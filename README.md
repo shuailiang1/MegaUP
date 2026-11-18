@@ -343,12 +343,13 @@ leaves idle or waiting:
   K = 12288). The peer-write kernel shares this scheduler.
 
 `MEGA_UP_PULL_IMPL=legacy` (or `implementation="legacy"` of
-`compile_headshard_pull_gemm`) selects the pull kernel of release 0.3.0 for
-comparison. It is a persistent GEMM of its own (128x256 tiles) in which each
-CTA runs four epilogue warps, one MMA warp, one TMA warp and two pull warps.
-Pull warps take tickets of 4, 8 or 16 rows from a global atomic queue, copy
-the rows' head shards from every peer into the local dense input, and publish
-one release-ordered ready count per M tile; the TMA warp waits for an M tile's
+`compile_headshard_pull_gemm`) selects the previous pull kernel: the kernel
+of release 0.3.0 with the three changes at the end of the list below. It is a
+persistent GEMM of its own (128x256 tiles) in which each CTA runs four
+epilogue warps, one MMA warp, one TMA warp and two pull warps. Pull warps
+take tickets of 4, 8 or 16 rows from a global atomic queue, copy the rows'
+head shards from every peer into the local dense input, and publish one
+release-ordered ready count per M tile; the TMA warp waits for an M tile's
 count before loading its A tiles. Two CTAs of a 1x2 cluster share each M tile
 and multicast A. In that kernel:
 
@@ -375,6 +376,19 @@ and multicast A. In that kernel:
   the first subtile of a tile, so the store pipeline's write-after-read
   dependency holds across tile boundaries regardless of warp timing (see
   [Epilogue regression test](#epilogue-regression-test)).
+- Changed since release 0.3.0: a ticket visits the peers starting at the
+  rank's own shard, as in the new kernel, so the ranks do not all read from
+  the same peer at the same moment. In one paired run this took up to 10% off
+  a call at U = 8 (8192x10240 at 2,048 tokens per rank), up to 5% at U = 4,
+  and nothing measurable at U = 2.
+- Changed since release 0.3.0: epilogue subtiles are 32 columns wide instead
+  of 16, so a tile takes half as many TMA stores. That pays when the output
+  is wide and the input narrow: 4096x256 and 8192x256 at U = 2 and 65,536
+  tokens per rank took 13% and 15% less time. Square weights changed by 3%
+  at most.
+- Changed since release 0.3.0: the kernel is a programmatic dependent launch,
+  like the peer-write kernel. Its pull and TMA warps wait for the preceding
+  launch before they read what it wrote. A call changed by 3% at most.
 
 ### Runtime
 
@@ -640,7 +654,7 @@ the GEMM.
 
 ### Since 0.3.0
 
-This development version changes two things, and both matter most at small
+This development version changes three things, and they matter most at small
 token counts:
 
 - **Per-call cost.** A prepared call costs about 0.04 ms of host time instead
@@ -649,9 +663,13 @@ token counts:
   (see [Runtime](#runtime)).
 - **Pull kernel.** The pull GEMM runs on the peer-write kernel's GEMM core
   (see [Head-shard pull GEMM](#head-shard-pull-gemm)).
+- **Previous pull kernel.** The pull kernel of release 0.3.0 stays selectable
+  with `MEGA_UP_PULL_IMPL=legacy` and has three changes of its own (the last
+  three items of the list in that section).
 
-The numbers below compare the new pull kernel with the 0.3.0 pull kernel
-(`MEGA_UP_PULL_IMPL=legacy`). Both were compiled in one process, each with a
+The numbers below compare the new pull kernel with the pull kernel of release
+0.3.0 as it was, before those three changes ("the 0.3.0 kernel"; see further
+below for the changed one). Both were compiled in one process, each with a
 process group, a runtime and a prepared executable of its own, so both use
 this version's per-call path. Six paths were timed in one loop: the PyTorch
 pipeline, the dense GEMM and, for each kernel, the prepared call and the
@@ -734,6 +752,24 @@ and two peer-writes measured in this way, including those with the smallest
 margins, were 1.10-1.31x and 1.11-1.14x faster than the pipeline. The
 one-shot wrappers, which prepare on every call, were not measured.
 
+The previous kernel with its three changes was measured in the same loop:
+side by side with the 0.3.0 kernel and the new kernel in a build in which
+each change was a switch (the matrix three times, the configurations outside
+it once), and with this version next to the new kernel (the matrix once). In
+the matrix its call took 0.83-1.02x the time of the call with the 0.3.0
+kernel (geometric mean of the three runs; median 0.97x at U = 8, 0.99x at
+U = 4 and 1.00x at U = 2), and 0.95-1.01x from 32,768 tokens per rank on. It
+was faster than the PyTorch pipeline in every measurement of the 346
+configurations, by 1.06x (8192x8192, U = 8, 2,048 tokens per rank) to 2.57x,
+including the three configurations in which the 0.3.0 kernel was not. The
+call with the new kernel took 0.80-1.05x the time of the call with the
+changed previous kernel in the matrix (with this version; median 0.94x) and
+0.77-1.06x in the configurations outside it (median 0.97x), and was the
+faster of the two in 276 of the 346 configurations. The previous kernel was
+faster by more than 2% in 35 configurations, 31 of them with U = 2 or 4 and
+most of them at up to 1,024 tokens per rank with an output narrower than 3072
+columns or an input of at most 512 columns.
+
 The scheduler change is shared with the peer-write kernel. With the two
 orders compiled side by side and timed once in such a loop (17
 configurations: weights from 2048x2048 to 12288x4096 with K from 1024 to
@@ -752,15 +788,16 @@ the output projection of six attention geometries (hidden 4096 to 8192, 32 or
 8,192 tokens, and the kernel alone took 0.99-1.03x; at 65,536 tokens per rank
 (15 configurations) the kernel alone took 1.00-1.01x.
 
-Correctness of this version: `pytest -m gpu tests/test_distributed.py` passes
+Correctness of this version, with the new pull kernel and again with
+`MEGA_UP_PULL_IMPL=legacy`: `pytest -m gpu tests/test_distributed.py` passes
 with CUTLASS DSL 4.4.2 (the matrix of weights, U and bias, and the
 back-to-back test at U = 2, 4 and 8), the back-to-back test also passes with
-DSL 4.8.1, and the contention test reports zero changed outputs for the new
-pull kernel in eleven configurations (hidden 2048 to 5120 and the pulls
-3072x4096, 2048x8192, 4096x1024, 1280x4096 and 6144x2048, at U = 2, 4 and 8,
-with and without bias, under elementwise and mixed contention). The larger
-matrix under [Correctness](#correctness) was run with release 0.3.0 and has
-not been repeated.
+DSL 4.8.1, and the contention test reports zero changed outputs in thirteen
+configurations (hidden 2048 to 5120 and the pulls 3072x4096, 2048x8192,
+4096x1024, 1280x4096, 6144x2048 and 8192x256, at U = 2, 4 and 8, with and
+without bias, under elementwise and mixed contention). The larger matrix
+under [Correctness](#correctness) was run with release 0.3.0 and has not been
+repeated.
 
 ### End to end
 
@@ -806,7 +843,7 @@ mega_up/
   kernels/
     peer_write_gemm.py       peer-write GEMM (QuACK-derived, Apache-2.0)
     headshard_pull_gemm.py   head-shard pull GEMM on that GEMM, and the
-                             0.3.0 pull kernel
+                             previous pull kernel
   ops.py                     BSHD / SBHD / THD host APIs
   runtime.py                 symmetric arena, barriers, shape rule
 benchmarks/

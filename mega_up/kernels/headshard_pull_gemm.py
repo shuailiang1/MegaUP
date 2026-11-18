@@ -13,8 +13,9 @@ shards that every peer staged in its symmetric buffer.
 Two implementations share the pull bookkeeping (per-epoch ticket queues and
 per-128-row ready counts). The default, :class:`HeadShardPullGemm`, runs the
 peer-write kernel's GEMM core (256x256 tiles on 2-CTA clusters) with a
-cooperative vector pull; ``implementation="legacy"`` selects the original
-1-CTA kernel described below.
+cooperative vector pull; ``implementation="legacy"`` selects the previous
+1-CTA kernel described below (the kernel of release 0.3.0 with a rotated peer
+order, a programmatic dependent launch and 32-column epilogue subtiles).
 
 The legacy kernel:
 
@@ -27,7 +28,10 @@ The legacy kernel:
 * The pull copies use the widest per-lane vector (256, 128 or 64 bit) that
   tiles the shard, bound their register footprint with row groups and column
   chunks, and publish one aggregated fence + release per worker and M tile;
-  the TMA producer gates each M tile with a single acquire spin.
+  the TMA producer gates each M tile with a single acquire spin. A ticket
+  visits the peers starting at the rank's own shard.
+* The kernel is a programmatic dependent launch: its pull and TMA warps wait
+  for the preceding launch before they read what it wrote.
 
 The kernel keeps communication and GEMM in one GPU launch and assigns fixed
 roles to eight warps in every CTA:
@@ -79,7 +83,7 @@ from .peer_write_gemm import (
 )
 
 IMPLEMENTATION_REVISION = "headshard-pull-v12-no-ticket-reservation"
-LEGACY_IMPLEMENTATION_REVISION = "headshard-pull-v7-deep-narrow-tickets"
+LEGACY_IMPLEMENTATION_REVISION = "headshard-pull-v8-rotate-pdl-epi32"
 
 WARP_SIZE = 32
 EPILOGUE_WARPS = (0, 1, 2, 3)
@@ -126,6 +130,9 @@ PULL_DEEP_MAX_SHARD_K = 256
 # spill (at 4 x 4096 the kernel needs a stack frame), so they are copied in
 # column chunks.
 PULL_MAX_ELEMENTS_IN_FLIGHT = 4 * 3072
+
+# Columns per epilogue subtile of the previous kernel (one TMA store each).
+LEGACY_EPI_TILE_N = 32
 
 # Each stage gathers one complete K-element row from all peer shards
 # into contiguous SMEM, then emits one SMEM-to-output bulk store of the row.
@@ -1088,7 +1095,7 @@ class HeadShardPullGemmKernel(_PullWorkerMixin):
         )
 
         if cutlass.const_expr(self.use_tma_store):
-            self.epi_tile = (self.tile_m, 16)
+            self.epi_tile = (self.tile_m, LEGACY_EPI_TILE_N)
             c_smem_layout_one = utils.sm100.make_smem_layout_epi(
                 self.c_dtype, self.c_layout, self.epi_tile, 1
             )
@@ -1292,6 +1299,9 @@ class HeadShardPullGemmKernel(_PullWorkerMixin):
             block=(self.threads_per_cta, 1, 1),
             cluster=(*self.cluster_shape_mn, 1),
             stream=stream,
+            # Programmatic dependent launch, as in the peer-write GEMM: the
+            # warps that read what the preceding launch wrote wait for it.
+            use_pdl=True,
         )
 
     @cute.kernel
@@ -1666,6 +1676,9 @@ class HeadShardPullGemmKernel(_PullWorkerMixin):
 
         if cutlass.const_expr(self.enable_bulk_pull):
             if warp_idx == self.pull_warp_id:
+                # The peers' staged rows and the zeroed workspaces are visible
+                # once the preceding launch has completed.
+                cute.arch.griddepcontrol_wait()
                 pull_worker_group = pull_worker_linear // cutlass.Int32(
                     PULL_CURSOR_SHARDS
                 )
@@ -1718,6 +1731,9 @@ class HeadShardPullGemmKernel(_PullWorkerMixin):
                 PULL_CURSOR_STRIDE
             )
             if warp_idx >= self.pull_warp_id:
+                # The peers' staged rows and the zeroed workspaces are visible
+                # once the preceding launch has completed.
+                cute.arch.griddepcontrol_wait()
                 # Rows (and columns) loaded into registers before they are
                 # stored; see _vector_pull_rows_per_ticket/_pull_column_chunks.
                 pull_rows_in_flight = self.pull_rows_in_flight
@@ -1741,7 +1757,11 @@ class HeadShardPullGemmKernel(_PullWorkerMixin):
                         chunk_first_token + cutlass.Int32(pull_rows_per_ticket)
                         <= logical_m
                     )
-                    for peer in cutlass.range_constexpr(up):
+                    for peer_idx in cutlass.range_constexpr(up):
+                        # A ticket visits the peers starting at this rank's
+                        # own shard, so the ranks do not all read from the
+                        # same peer at the same moment.
+                        peer = (rank + peer_idx) % up
                         peer_address = peer_address_table[peer]
                         peer_ptr = cute.make_ptr(
                             cutlass.BFloat16,
@@ -1846,6 +1866,9 @@ class HeadShardPullGemmKernel(_PullWorkerMixin):
         # One TMA warp issues both A and B into one transaction barrier per
         # pipeline stage.
         if warp_idx == self.tma_warp_id:
+            # The weight, the workspaces and (through the pull) the peers'
+            # rows are visible once the preceding launch has completed.
+            cute.arch.griddepcontrol_wait()
             if cutlass.const_expr(self.enable_clc):
                 sched_prod_state = pipeline.make_pipeline_state(
                     pipeline.PipelineUserType.Producer, self.clc_sched_stages
@@ -2073,6 +2096,8 @@ class HeadShardPullGemmKernel(_PullWorkerMixin):
                 else:
                     work_linear += cluster_stride
 
+            # The last MMA of this CTA is issued: a dependent launch may start.
+            cute.arch.griddepcontrol_launch_dependents()
             if cutlass.const_expr(self.enable_clc):
                 acc_pipeline.producer_acquire(acc_state)
                 with cute.arch.elect_one():
@@ -3234,7 +3259,7 @@ def compile_headshard_pull_gemm(
 
     ``implementation`` selects ``"framework"`` (the pull on the peer-write
     GEMM core, the default; the tile, stage and CLC arguments do not apply)
-    or ``"legacy"`` (the original 1-CTA kernel); the ``MEGA_UP_PULL_IMPL``
+    or ``"legacy"`` (the previous 1-CTA kernel); the ``MEGA_UP_PULL_IMPL``
     environment variable sets the default.
     """
     global _KERNEL_COMPILE_COUNT
