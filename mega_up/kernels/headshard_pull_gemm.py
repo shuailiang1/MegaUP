@@ -51,6 +51,8 @@ from cuda.bindings.driver import CUstream
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir.dialects import llvm, nvvm
 
+from .peer_write_gemm import _cutlass_442_converter_compatibility
+
 IMPLEMENTATION_REVISION = "headshard-pull-v7-deep-narrow-tickets"
 
 WARP_SIZE = 32
@@ -2360,13 +2362,6 @@ class CompiledHeadShardPullGemm:
     weight_t_view: torch.Tensor
     out_3d_view: torch.Tensor
     dy_3d_view: torch.Tensor
-    peer_arg: object
-    pull_cursor_arg: object
-    ready_arg: object
-    weight_arg: object
-    out_arg: object
-    dy_arg: object
-    bias_arg: object
     logical_m: int
     m_rows: int
     n: int
@@ -2389,6 +2384,10 @@ class CompiledHeadShardPullGemm:
     pull_rows_per_ticket: int = 0
     pull_col_chunks: int = 1
     bias_torch: torch.Tensor | None = None
+    # Launches share ``dy`` and ``out``, so callers must order them; waiting
+    # for ``workspace_ready_event`` once after each zeroing therefore orders
+    # every later launch after it as well.
+    workspace_wait: bool = True
 
     def reset_workspace(
         self,
@@ -2403,27 +2402,46 @@ class CompiledHeadShardPullGemm:
             self.ready_counts_torch.zero_()
             self.workspace_ready_event.record(stream)
         self.epoch = 0
+        self.workspace_wait = True
 
-    def __call__(self, stream: torch.cuda.Stream | None = None) -> None:
+    def __call__(
+        self,
+        stream: torch.cuda.Stream | None = None,
+        *,
+        peer_address_table: torch.Tensor | None = None,
+    ) -> None:
+        """Launch on ``stream`` (default: the current stream).
+
+        ``peer_address_table`` replaces the bound table for this launch; it
+        must match the bound one in shape, dtype and device.
+        """
+
         if self.epoch >= self.workspace_epochs:
             raise RuntimeError(
                 f"single-kernel workspace exhausted after {self.workspace_epochs} calls"
             )
-        if stream is None:
-            stream = torch.cuda.current_stream(self.out_3d_view.device)
-        stream.wait_event(self.workspace_ready_event)
+        if stream is not None:
+            with torch.cuda.stream(stream):
+                self(peer_address_table=peer_address_table)
+            return
+        if self.workspace_wait:
+            torch.cuda.current_stream(self.out_3d_view.device).wait_event(
+                self.workspace_ready_event
+            )
+            self.workspace_wait = False
         self.compiled(
-            self.peer_arg,
-            self.pull_cursor_arg,
-            self.ready_arg,
-            self.weight_arg,
-            self.out_arg,
-            self.dy_arg,
-            self.bias_arg,
-            cutlass.Int32(self.logical_m),
-            cutlass.Int32(self.peer_rows),
-            cutlass.Int32(self.epoch),
-            stream=CUstream(stream.cuda_stream),
+            self.peer_address_table_torch
+            if peer_address_table is None
+            else peer_address_table,
+            self.pull_cursors_torch,
+            self.ready_counts_torch,
+            self.weight_t_view,
+            self.out_3d_view,
+            self.dy_3d_view,
+            self.bias_torch,
+            self.logical_m,
+            self.peer_rows,
+            self.epoch,
         )
         self.epoch += 1
 
@@ -2488,6 +2506,9 @@ def compile_headshard_pull_gemm(
 
     ``hidden`` is optional and only checked: callers that pass the pulled
     width explicitly must pass K.
+
+    The per-epoch workspaces are zeroed on ``stream`` (default: the current
+    stream); a launch runs on the current stream or the one it is given.
     """
     global _KERNEL_COMPILE_COUNT
 
@@ -2615,45 +2636,26 @@ def compile_headshard_pull_gemm(
         max_active_ctas = torch.cuda.get_device_properties(
             out.device
         ).multi_processor_count
-    pull_cursors = torch.zeros(
-        (workspace_epochs * PULL_CURSOR_STRIDE,),
-        dtype=torch.int32,
-        device=out.device,
-    )
-    # Flat dynamic workspace: one Int32 per (epoch, m_tile).
-    ready_counts = torch.zeros(
-        (workspace_epochs * num_m_tiles,), dtype=torch.int32, device=out.device
-    )
+    if stream is None:
+        stream = torch.cuda.current_stream(out.device)
+    with torch.cuda.stream(stream):
+        pull_cursors = torch.zeros(
+            (workspace_epochs * PULL_CURSOR_STRIDE,),
+            dtype=torch.int32,
+            device=out.device,
+        )
+        # Flat dynamic workspace: one Int32 per (epoch, m_tile).
+        ready_counts = torch.zeros(
+            (workspace_epochs * num_m_tiles,), dtype=torch.int32, device=out.device
+        )
     workspace_ready_event = torch.cuda.Event()
-    workspace_ready_event.record(torch.cuda.current_stream(out.device))
+    workspace_ready_event.record(stream)
 
     # CuTe dense GEMM convention:
     # A = [M,K,L], B = [N,K,L], C = [M,N,L].
     dy_3d_view = dy.unsqueeze(-1)
     weight_t_view = weight.unsqueeze(-1)
     out_3d_view = out.unsqueeze(-1)
-
-    peer_arg = from_dlpack(peer_address_table, assumed_align=8)
-    # Both workspaces are dynamic-length so the epoch count is not compiled in.
-    pull_cursor_arg = from_dlpack(pull_cursors, assumed_align=4).mark_layout_dynamic(
-        leading_dim=0
-    )
-    ready_arg = from_dlpack(ready_counts, assumed_align=4).mark_layout_dynamic(
-        leading_dim=0
-    )
-    weight_arg = from_dlpack(weight_t_view, assumed_align=16)
-    # M is dynamic so a single compiled kernel serves every sequence length.
-    out_arg = from_dlpack(out_3d_view, assumed_align=16).mark_compact_shape_dynamic(
-        mode=0, stride_order=out_3d_view.dim_order(), divisibility=1
-    )
-    # 32-byte base alignment is required by the 256-bit pull stores into dy.
-    dy_arg = from_dlpack(dy_3d_view, assumed_align=32).mark_compact_shape_dynamic(
-        mode=0, stride_order=dy_3d_view.dim_order(), divisibility=1
-    )
-    bias_arg = None if bias is None else from_dlpack(bias, assumed_align=16)
-
-    if stream is None:
-        stream = torch.cuda.current_stream(out.device)
 
     op = HeadShardPullGemmKernel(
         tile_m=tile_m,
@@ -2713,25 +2715,41 @@ def compile_headshard_pull_gemm(
     )
     cached = _KERNEL_CACHE.get(cache_key)
     if cached is None:
-        compiled = cute.compile(
-            op,
-            peer_arg,
-            pull_cursor_arg,
-            ready_arg,
-            weight_arg,
-            out_arg,
-            dy_arg,
-            bias_arg,
-            rank,
-            up,
-            pull_chunk_m,
-            pull_rows_per_ticket,
-            cutlass.Int32(logical_m),
-            cutlass.Int32(peer_rows),
-            cutlass.Int32(0),
-            stream=CUstream(stream.cuda_stream),
-            options="--generate-line-info",
+
+        def example(tensor: torch.Tensor, align: int):
+            return from_dlpack(tensor, assumed_align=align, enable_tvm_ffi=True)
+
+        # Both workspaces are dynamic-length so the epoch count is not compiled in.
+        pull_cursor_arg = example(pull_cursors, 4).mark_layout_dynamic(leading_dim=0)
+        ready_arg = example(ready_counts, 4).mark_layout_dynamic(leading_dim=0)
+        # M is dynamic so a single compiled kernel serves every sequence length.
+        out_arg = example(out_3d_view, 16).mark_compact_shape_dynamic(
+            mode=0, stride_order=out_3d_view.dim_order(), divisibility=1
         )
+        # 32-byte base alignment is required by the 256-bit pull stores into dy.
+        dy_arg = example(dy_3d_view, 32).mark_compact_shape_dynamic(
+            mode=0, stride_order=dy_3d_view.dim_order(), divisibility=1
+        )
+        with _cutlass_442_converter_compatibility():
+            compiled = cute.compile(
+                op,
+                example(peer_address_table, 8),
+                pull_cursor_arg,
+                ready_arg,
+                example(weight_t_view, 16),
+                out_arg,
+                dy_arg,
+                None if bias is None else example(bias, 16),
+                rank,
+                up,
+                pull_chunk_m,
+                pull_rows_per_ticket,
+                cutlass.Int32(logical_m),
+                cutlass.Int32(peer_rows),
+                cutlass.Int32(0),
+                stream=cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+                options="--generate-line-info --enable-tvm-ffi",
+            )
         _KERNEL_COMPILE_COUNT += 1
         cached = (compiled, op.num_ab_stage, op.num_c_stage, op.use_tma_store)
         _KERNEL_CACHE[cache_key] = cached
@@ -2746,13 +2764,6 @@ def compile_headshard_pull_gemm(
         weight_t_view=weight_t_view,
         out_3d_view=out_3d_view,
         dy_3d_view=dy_3d_view,
-        peer_arg=peer_arg,
-        pull_cursor_arg=pull_cursor_arg,
-        ready_arg=ready_arg,
-        weight_arg=weight_arg,
-        out_arg=out_arg,
-        dy_arg=dy_arg,
-        bias_arg=bias_arg,
         logical_m=logical_m,
         m_rows=logical_m,
         n=n,

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import struct
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 
@@ -674,6 +674,43 @@ class _ProjectionWidths:
 # ---------------------------------------------------------------------------
 
 
+def _accepts(tensor: object, size: torch.Size, device_index: int) -> bool:
+    """Whether ``tensor`` is a contiguous BF16 tensor of ``size`` on CUDA
+    device ``device_index``."""
+
+    return (
+        isinstance(tensor, Tensor)
+        and tensor.shape == size
+        and tensor.dtype == torch.bfloat16
+        and tensor.get_device() == device_index
+        and tensor.is_contiguous()
+    )
+
+
+def _overlaps_arena(tensor: Tensor, runtime: MegaUPRuntime) -> bool:
+    start = tensor.data_ptr()
+    arena_start = runtime.arena.data_ptr()
+    return (
+        start < arena_start + runtime.arena_nbytes
+        and arena_start < start + tensor.numel() * tensor.element_size()
+    )
+
+
+def _check_outside_arena(tensor: Tensor, runtime: MegaUPRuntime, name: str) -> None:
+    if _overlaps_arena(tensor, runtime):
+        raise ValueError(f"{name} must not overlap the Mega-UP arena")
+
+
+@dataclass(frozen=True)
+class _PeerWritePlan:
+    """Launch and received rows for one arena offset."""
+
+    launch: object
+    # This rank's arena slots at the offset, in the shape of the copy into
+    # the output.
+    received: Tensor
+
+
 def _bind_peer_write(
     weight: Tensor,
     runtime: MegaUPRuntime,
@@ -683,51 +720,154 @@ def _bind_peer_write(
     operation: str,
     metadata: object,
     validate_group: bool,
-) -> object:
-    """Bind the kernel to this rank's slot in every peer arena, with
-    collective error checks."""
+) -> dict[int, object]:
+    """Bind the kernel to this rank's slot in every peer arena at each offset
+    the runtime can place the operation at, with collective error checks."""
 
-    launch = None
+    launches = None
     setup_error: str | None = None
     try:
         from .kernels.peer_write_gemm import make_peer_write_launch
 
         out_features, in_features = int(weight.shape[0]), int(weight.shape[1])
-        launch = make_peer_write_launch(
-            weight.unsqueeze(0),
-            None,
-            tuple(
-                peer.unsqueeze(0)
-                for peer in runtime.remote_write_views(rows, out_features)
-            ),
-            a_shape=(1, rows, in_features),
-            bias=bias,
-            local_rank=runtime.local_rank,
-        )
+        launches = {
+            offset: make_peer_write_launch(
+                weight.unsqueeze(0),
+                None,
+                tuple(
+                    peer.unsqueeze(0)
+                    for peer in runtime.remote_write_views(rows, out_features, offset)
+                ),
+                a_shape=(1, rows, in_features),
+                bias=bias,
+                local_rank=runtime.local_rank,
+            )
+            for offset in runtime.offsets(rows * out_features)
+        }
     except Exception as error:
         setup_error = f"{type(error).__name__}: {error}"
     if validate_group:
         _collective_validate(runtime, f"{operation}_setup", metadata, setup_error)
     if setup_error is not None:
         raise RuntimeError(setup_error)
-    assert launch is not None
-    return launch
+    assert launches is not None
+    return launches
 
 
-def _run_prepared_peer_write(
+def _peer_write_plans(
+    launches: dict[int, object],
     runtime: MegaUPRuntime,
-    launch: object,
-    x: Tensor,
     rows: int,
-    materialize: Callable[[], object],
-) -> None:
-    with torch.no_grad(), runtime.lease():
-        launch(x.view(1, rows, -1))
-        materialize()
+    out_features: int,
+    received_shape: tuple[int, ...],
+    permutation: tuple[int, ...] | None = None,
+) -> dict[int, _PeerWritePlan]:
+    plans = {}
+    for offset, launch in launches.items():
+        received = runtime.slots(rows, out_features, offset).view(received_shape)
+        if permutation is not None:
+            received = received.permute(permutation)
+        plans[offset] = _PeerWritePlan(launch, received)
+    return plans
+
+
+class _PeerWriteCall:
+    """The per-call path shared by the prepared peer-write executables."""
+
+    def __init__(
+        self,
+        runtime: MegaUPRuntime,
+        plans: dict[int, _PeerWritePlan],
+        *,
+        rows: int,
+        in_features: int,
+        out_features: int,
+        input_shape: tuple[int, ...],
+        output_shape: tuple[int, ...],
+        index: Tensor | None,
+    ) -> None:
+        self.runtime = runtime
+        self.plans = plans
+        self.footprint = rows * out_features
+        self.a_size = (rows, in_features, 1)
+        self.a_stride = (in_features, 1, rows * in_features)
+        self.input_size = torch.Size(input_shape)
+        self.output_size = torch.Size(output_shape)
+        self.device = runtime.device
+        self.device_index = runtime.device.index
+        self.index = index
+        received = next(iter(plans.values())).received
+        # A permuted received view needs the output viewed the same way.
+        self.out_view = None if received.shape == self.output_size else received.shape
+
+    def accepts(self, x: object, out: object) -> bool:
+        return (
+            _accepts(x, self.input_size, self.device_index)
+            and (out is None or _accepts(out, self.output_size, self.device_index))
+            and not _overlaps_arena(x, self.runtime)
+        )
+
+    def __call__(self, x: Tensor, out: Tensor) -> None:
+        runtime = self.runtime
+        with torch.no_grad():
+            a_p = x.as_strided(self.a_size, self.a_stride)
+            target = out if self.out_view is None else out.view(self.out_view)
+            runtime.enter()
+            try:
+                plan = self.plans[runtime.place(self.footprint)]
+                plan.launch.run(a_p)
+                runtime.barrier()
+                if self.index is None:
+                    target.copy_(plan.received)
+                else:
+                    torch.index_select(plan.received, 0, self.index, out=target)
+            finally:
+                runtime.exit()
+
+
+class _PreparedPeerWrite(_ProjectionWidths):
+    """Shared call path of the prepared peer-write executables."""
+
+    runtime: MegaUPRuntime
+    plans: dict[int, _PeerWritePlan]
+    _call: _PeerWriteCall
+
+    @property
+    def launch(self) -> object:
+        """The launch that writes at arena offset 0."""
+
+        return self.plans[0].launch
+
+    def _bind_call(self, input_shape: tuple[int, ...], rows: int, index: Tensor | None) -> None:
+        self._call = _PeerWriteCall(
+            self.runtime,
+            self.plans,
+            rows=rows,
+            in_features=self.in_features,
+            out_features=self.out_features,
+            input_shape=input_shape,
+            output_shape=self.output_shape,
+            index=index,
+        )
+
+    def __call__(
+        self,
+        x: Tensor,
+        *,
+        out: Tensor | None = None,
+        validate_group: bool = True,
+    ) -> Tensor:
+        call = self._call
+        if validate_group or not call.accepts(x, out):
+            self._validate(x, out, validate_group)
+        if out is None:
+            out = torch.empty(call.output_size, dtype=torch.bfloat16, device=call.device)
+        call(x, out)
+        return out
 
 
 @dataclass
-class PreparedPeerWriteGemm(_ProjectionWidths):
+class PreparedPeerWriteGemm(_PreparedPeerWrite):
     """Reusable peer-write executable for a fixed ``[B,S,H,D]`` input shape."""
 
     runtime: MegaUPRuntime
@@ -736,8 +876,15 @@ class PreparedPeerWriteGemm(_ProjectionWidths):
     sequence: int
     heads: int
     head_dim: int
-    launch: object
+    plans: dict[int, _PeerWritePlan]
     bias: Tensor | None = None
+
+    def __post_init__(self) -> None:
+        self._bind_call(
+            (self.batch, self.sequence, self.heads, self.head_dim),
+            self.batch * self.sequence,
+            None,
+        )
 
     @property
     def output_shape(self) -> tuple[int, int, int, int]:
@@ -748,13 +895,7 @@ class PreparedPeerWriteGemm(_ProjectionWidths):
             self.head_dim,
         )
 
-    def __call__(
-        self,
-        x: Tensor,
-        *,
-        out: Tensor | None = None,
-        validate_group: bool = True,
-    ) -> Tensor:
+    def _validate(self, x: object, out: Tensor | None, validate_group: bool) -> None:
         expected = (self.batch, self.sequence, self.heads, self.head_dim)
         shape: tuple[int, int, int, int] | None = None
         local_error: str | None = None
@@ -770,6 +911,7 @@ class PreparedPeerWriteGemm(_ProjectionWidths):
                     f"prepared peer-write GEMM expects BSHD {expected}, got {shape}"
                 )
             _check_out(out, self.output_shape, self.runtime)
+            _check_outside_arena(x, self.runtime, "input")
         except Exception as error:
             local_error = f"{type(error).__name__}: {error}"
         if validate_group:
@@ -789,28 +931,10 @@ class PreparedPeerWriteGemm(_ProjectionWidths):
             )
         if local_error is not None:
             raise ValueError(local_error)
-        if out is None:
-            out = torch.empty(
-                self.output_shape, dtype=torch.bfloat16, device=self.runtime.device
-            )
-        _run_prepared_peer_write(
-            self.runtime,
-            self.launch,
-            x,
-            self.batch * self.sequence,
-            lambda: self.runtime.copy_peer_written(
-                batch=self.batch,
-                sequence=self.sequence,
-                shard_heads=self.output_shape[2],
-                head_dim=self.head_dim,
-                out=out,
-            ),
-        )
-        return out
 
 
 @dataclass
-class PreparedPeerWriteGemmSBHD(_ProjectionWidths):
+class PreparedPeerWriteGemmSBHD(_PreparedPeerWrite):
     """Reusable peer-write executable for a fixed sequence-first ``[S,B,H,D]``
     input shape."""
 
@@ -820,8 +944,15 @@ class PreparedPeerWriteGemmSBHD(_ProjectionWidths):
     batch: int
     heads: int
     head_dim: int
-    launch: object
+    plans: dict[int, _PeerWritePlan]
     bias: Tensor | None = None
+
+    def __post_init__(self) -> None:
+        self._bind_call(
+            (self.sequence, self.batch, self.heads, self.head_dim),
+            self.sequence * self.batch,
+            None,
+        )
 
     @property
     def output_shape(self) -> tuple[int, int, int, int]:
@@ -832,13 +963,7 @@ class PreparedPeerWriteGemmSBHD(_ProjectionWidths):
             self.head_dim,
         )
 
-    def __call__(
-        self,
-        x: Tensor,
-        *,
-        out: Tensor | None = None,
-        validate_group: bool = True,
-    ) -> Tensor:
+    def _validate(self, x: object, out: Tensor | None, validate_group: bool) -> None:
         expected = (self.sequence, self.batch, self.heads, self.head_dim)
         shape: tuple[int, int, int, int] | None = None
         local_error: str | None = None
@@ -855,6 +980,7 @@ class PreparedPeerWriteGemmSBHD(_ProjectionWidths):
                     f"got {shape}"
                 )
             _check_out(out, self.output_shape, self.runtime)
+            _check_outside_arena(x, self.runtime, "input")
         except Exception as error:
             local_error = f"{type(error).__name__}: {error}"
         if validate_group:
@@ -874,33 +1000,10 @@ class PreparedPeerWriteGemmSBHD(_ProjectionWidths):
             )
         if local_error is not None:
             raise ValueError(local_error)
-        if out is None:
-            out = torch.empty(
-                self.output_shape, dtype=torch.bfloat16, device=self.runtime.device
-            )
-        up = self.runtime.up
-        rows = self.sequence * self.batch
-        shard_heads = self.output_shape[2]
-        # Rows are sequence-major, so the receive slots already hold
-        # [UP*S,B,H/UP,D] and the materialization is one contiguous copy.
-        _run_prepared_peer_write(
-            self.runtime,
-            self.launch,
-            x,
-            rows,
-            lambda: self.runtime.copy_peer_written(
-                batch=1,
-                sequence=rows,
-                shard_heads=shard_heads,
-                head_dim=self.head_dim,
-                out=out.view(1, up * rows, shard_heads, self.head_dim),
-            ),
-        )
-        return out
 
 
 @dataclass
-class PreparedPeerWriteGemmTHD(_ProjectionWidths):
+class PreparedPeerWriteGemmTHD(_PreparedPeerWrite):
     """Reusable packed-THD peer-write executable for a fixed token count.
 
     ``layout`` is ``None`` for the contiguous-slab contract (output rows in
@@ -913,9 +1016,16 @@ class PreparedPeerWriteGemmTHD(_ProjectionWidths):
     tokens: int
     heads: int
     head_dim: int
-    launch: object
+    plans: dict[int, _PeerWritePlan]
     layout: THDLayout | None = None
     bias: Tensor | None = None
+
+    def __post_init__(self) -> None:
+        self._bind_call(
+            (self.tokens, self.heads, self.head_dim),
+            self.tokens,
+            None if self.layout is None else self.layout.to_thd_index,
+        )
 
     @property
     def output_shape(self) -> tuple[int, int, int]:
@@ -925,13 +1035,7 @@ class PreparedPeerWriteGemmTHD(_ProjectionWidths):
             self.head_dim,
         )
 
-    def __call__(
-        self,
-        x: Tensor,
-        *,
-        out: Tensor | None = None,
-        validate_group: bool = True,
-    ) -> Tensor:
+    def _validate(self, x: object, out: Tensor | None, validate_group: bool) -> None:
         expected = (self.tokens, self.heads, self.head_dim)
         shape: tuple[int, int, int] | None = None
         local_error: str | None = None
@@ -949,6 +1053,7 @@ class PreparedPeerWriteGemmTHD(_ProjectionWidths):
                     f"got {shape}"
                 )
             _check_out(out, self.output_shape, self.runtime)
+            _check_outside_arena(x, self.runtime, "input")
         except Exception as error:
             local_error = f"{type(error).__name__}: {error}"
         if validate_group:
@@ -969,33 +1074,6 @@ class PreparedPeerWriteGemmTHD(_ProjectionWidths):
             )
         if local_error is not None:
             raise ValueError(local_error)
-        if out is None:
-            out = torch.empty(
-                self.output_shape, dtype=torch.bfloat16, device=self.runtime.device
-            )
-        up = self.runtime.up
-        shard_heads = self.output_shape[1]
-        layout = self.layout
-
-        def materialize() -> None:
-            if layout is None:
-                # Source-major order is the global packed order: one contiguous copy.
-                self.runtime.copy_peer_written(
-                    batch=1,
-                    sequence=self.tokens,
-                    shard_heads=shard_heads,
-                    head_dim=self.head_dim,
-                    out=out.view(1, up * self.tokens, shard_heads, self.head_dim),
-                )
-            else:
-                self.runtime.copy_peer_written_indexed(
-                    rows=self.tokens,
-                    index=layout.to_thd_index,
-                    out=out,
-                )
-
-        _run_prepared_peer_write(self.runtime, self.launch, x, self.tokens, materialize)
-        return out
 
 
 def prepare_peer_write_gemm_bshd(
@@ -1040,7 +1118,7 @@ def prepare_peer_write_gemm_bshd(
         )
     if local_error is not None:
         raise ValueError(local_error)
-    launch = _bind_peer_write(
+    launches = _bind_peer_write(
         weight,
         runtime,
         bias=bias,
@@ -1049,6 +1127,13 @@ def prepare_peer_write_gemm_bshd(
         metadata=metadata,
         validate_group=validate_group,
     )
+    up = runtime.up
+    shard_heads = out_features // (up * head_dim)
+    if batch == 1:
+        received_shape, permutation = (1, up * sequence, shard_heads, head_dim), None
+    else:
+        received_shape = (up, batch, sequence, shard_heads, head_dim)
+        permutation = (1, 0, 2, 3, 4)
     return PreparedPeerWriteGemm(
         runtime=runtime,
         weight=weight,
@@ -1056,7 +1141,9 @@ def prepare_peer_write_gemm_bshd(
         sequence=sequence,
         heads=heads,
         head_dim=head_dim,
-        launch=launch,
+        plans=_peer_write_plans(
+            launches, runtime, batch * sequence, out_features, received_shape, permutation
+        ),
         bias=bias,
     )
 
@@ -1097,7 +1184,7 @@ def prepare_peer_write_gemm_sbhd(
         )
     if local_error is not None:
         raise ValueError(local_error)
-    launch = _bind_peer_write(
+    launches = _bind_peer_write(
         weight,
         runtime,
         bias=bias,
@@ -1106,6 +1193,10 @@ def prepare_peer_write_gemm_sbhd(
         metadata=metadata,
         validate_group=validate_group,
     )
+    up = runtime.up
+    # Rows are sequence-major, so the receive slots already hold
+    # [UP*S,B,H/UP,D] and the materialization is one contiguous copy.
+    received_shape = (up * sequence, batch, out_features // (up * head_dim), head_dim)
     return PreparedPeerWriteGemmSBHD(
         runtime=runtime,
         weight=weight,
@@ -1113,7 +1204,9 @@ def prepare_peer_write_gemm_sbhd(
         batch=batch,
         heads=heads,
         head_dim=head_dim,
-        launch=launch,
+        plans=_peer_write_plans(
+            launches, runtime, sequence * batch, out_features, received_shape
+        ),
         bias=bias,
     )
 
@@ -1177,7 +1270,7 @@ def prepare_peer_write_gemm_thd(
     if local_error is not None:
         raise ValueError(local_error)
     assert tokens is not None
-    launch = _bind_peer_write(
+    launches = _bind_peer_write(
         weight,
         runtime,
         bias=bias,
@@ -1186,13 +1279,17 @@ def prepare_peer_write_gemm_thd(
         metadata=metadata,
         validate_group=validate_group,
     )
+    up = runtime.up
+    # Source-major order is the global packed order: without a layout the
+    # materialization is one contiguous copy, with one a row gather.
+    received_shape = (up * tokens, out_features // (up * head_dim), head_dim)
     return PreparedPeerWriteGemmTHD(
         runtime=runtime,
         weight=weight,
         tokens=tokens,
         heads=heads,
         head_dim=head_dim,
-        launch=launch,
+        plans=_peer_write_plans(launches, runtime, tokens, out_features, received_shape),
         layout=layout,
         bias=bias,
     )
@@ -1443,22 +1540,103 @@ def _compile_pull(
     return materialized_input, output_2d, compiled
 
 
-def _run_prepared_pull(
+@dataclass(frozen=True)
+class _PullPlan:
+    """Staging view and peer address table for one arena offset."""
+
+    # This rank's arena slots at the offset, in the shape of the staging copy.
+    staged: Tensor
+    peer_table: Tensor
+
+
+def _pull_plans(
     runtime: MegaUPRuntime,
-    compiled: object,
-    stage: Callable[[], object],
-) -> None:
-    with torch.no_grad(), runtime.lease():
-        stream = torch.cuda.current_stream(runtime.device)
-        if compiled.epoch >= compiled.workspace_epochs:
-            compiled.reset_workspace(stream)
-        stage()
-        compiled(stream=stream)
-        runtime.finish_pull()
+    rows: int,
+    in_features: int,
+    staged_shape: tuple[int, ...],
+) -> dict[int, _PullPlan]:
+    return {
+        offset: _PullPlan(
+            runtime.slots(rows, in_features, offset).view(staged_shape),
+            runtime.peer_table(offset),
+        )
+        for offset in runtime.offsets(rows * in_features)
+    }
+
+
+class _PullCall:
+    """The per-call path shared by the prepared pull executables."""
+
+    def __init__(
+        self,
+        runtime: MegaUPRuntime,
+        compiled: object,
+        plans: dict[int, _PullPlan],
+        *,
+        rows: int,
+        in_features: int,
+        input_shape: tuple[int, ...],
+        source_view: tuple[int, ...] | None,
+        index: Tensor | None,
+    ) -> None:
+        self.runtime = runtime
+        self.compiled = compiled
+        self.plans = plans
+        self.footprint = rows * in_features
+        self.input_size = torch.Size(input_shape)
+        self.device_index = runtime.device.index
+        # ``[B,UP*S,...]`` inputs are staged through a ``[B,UP,S,...]`` view
+        # whose first two modes are swapped; other inputs are copied as is.
+        self.source_view = source_view
+        self.index = index
+
+    def accepts(self, head_x: object) -> bool:
+        return _accepts(head_x, self.input_size, self.device_index) and not (
+            _overlaps_arena(head_x, self.runtime)
+        )
+
+    def __call__(self, head_x: Tensor) -> None:
+        runtime = self.runtime
+        compiled = self.compiled
+        with torch.no_grad():
+            source = head_x
+            if self.source_view is not None:
+                source = head_x.view(self.source_view).permute(1, 0, 2, 3, 4)
+            runtime.enter()
+            try:
+                plan = self.plans[runtime.place(self.footprint)]
+                if compiled.epoch >= compiled.workspace_epochs:
+                    compiled.reset_workspace()
+                if self.index is None:
+                    plan.staged.copy_(source)
+                else:
+                    torch.index_select(source, 0, self.index, out=plan.staged)
+                runtime.barrier()
+                compiled(peer_address_table=plan.peer_table)
+            finally:
+                runtime.exit()
+
+
+class _PreparedPull(_ProjectionWidths):
+    """Shared call path of the prepared pull executables."""
+
+    _call: _PullCall
+
+    def __call__(
+        self,
+        head_x: Tensor,
+        *,
+        validate_group: bool = True,
+    ) -> Tensor:
+        call = self._call
+        if validate_group or not call.accepts(head_x):
+            self._validate(head_x, validate_group)
+        call(head_x)
+        return self.output
 
 
 @dataclass
-class PreparedHeadShardPullGemm(_ProjectionWidths):
+class PreparedHeadShardPullGemm(_PreparedPull):
     """Reusable pull-GEMM executable with stable input/output buffers."""
 
     runtime: MegaUPRuntime
@@ -1470,7 +1648,25 @@ class PreparedHeadShardPullGemm(_ProjectionWidths):
     materialized_input: Tensor
     output_2d: Tensor
     compiled: object
+    plans: dict[int, _PullPlan]
     bias: Tensor | None = None
+
+    def __post_init__(self) -> None:
+        up = self.runtime.up
+        self._call = _PullCall(
+            self.runtime,
+            self.compiled,
+            self.plans,
+            rows=self.batch * self.sequence,
+            in_features=self.in_features,
+            input_shape=self.input_shape,
+            source_view=(
+                None
+                if self.batch == 1
+                else (self.batch, up, self.sequence, self.heads // up, self.head_dim)
+            ),
+            index=None,
+        )
 
     @property
     def input_shape(self) -> tuple[int, int, int, int]:
@@ -1490,12 +1686,7 @@ class PreparedHeadShardPullGemm(_ProjectionWidths):
             self.head_dim,
         )
 
-    def __call__(
-        self,
-        head_x: Tensor,
-        *,
-        validate_group: bool = True,
-    ) -> Tensor:
+    def _validate(self, head_x: object, validate_group: bool) -> None:
         expected = (
             self.batch,
             self.sequence,
@@ -1511,6 +1702,7 @@ class PreparedHeadShardPullGemm(_ProjectionWidths):
                     "prepared pull-GEMM expects logical BSHD "
                     f"{expected}, got {shape}"
                 )
+            _check_outside_arena(head_x, self.runtime, "head-parallel input")
         except Exception as error:
             local_error = f"{type(error).__name__}: {error}"
         if validate_group:
@@ -1531,16 +1723,10 @@ class PreparedHeadShardPullGemm(_ProjectionWidths):
             )
         if local_error is not None:
             raise ValueError(local_error)
-        _run_prepared_pull(
-            self.runtime,
-            self.compiled,
-            lambda: self.runtime.stage_head_parallel(head_x),
-        )
-        return self.output
 
 
 @dataclass
-class PreparedHeadShardPullGemmSBHD(_ProjectionWidths):
+class PreparedHeadShardPullGemmSBHD(_PreparedPull):
     """Reusable sequence-first pull-GEMM executable with stable buffers."""
 
     runtime: MegaUPRuntime
@@ -1552,7 +1738,22 @@ class PreparedHeadShardPullGemmSBHD(_ProjectionWidths):
     materialized_input: Tensor
     output_2d: Tensor
     compiled: object
+    plans: dict[int, _PullPlan]
     bias: Tensor | None = None
+
+    def __post_init__(self) -> None:
+        # Rank chunks follow each other along S and rows are sequence-major,
+        # so the destination-major staging is one contiguous copy.
+        self._call = _PullCall(
+            self.runtime,
+            self.compiled,
+            self.plans,
+            rows=self.sequence * self.batch,
+            in_features=self.in_features,
+            input_shape=self.input_shape,
+            source_view=None,
+            index=None,
+        )
 
     @property
     def input_shape(self) -> tuple[int, int, int, int]:
@@ -1572,12 +1773,7 @@ class PreparedHeadShardPullGemmSBHD(_ProjectionWidths):
             self.head_dim,
         )
 
-    def __call__(
-        self,
-        head_x: Tensor,
-        *,
-        validate_group: bool = True,
-    ) -> Tensor:
+    def _validate(self, head_x: object, validate_group: bool) -> None:
         expected = (self.sequence, self.batch, self.heads, self.head_dim)
         shape: tuple[int, int, int, int] | None = None
         local_error: str | None = None
@@ -1590,6 +1786,7 @@ class PreparedHeadShardPullGemmSBHD(_ProjectionWidths):
                     "prepared SBHD pull-GEMM expects logical (S,B,H,D) "
                     f"{expected}, got {shape}"
                 )
+            _check_outside_arena(head_x, self.runtime, "head-parallel input")
         except Exception as error:
             local_error = f"{type(error).__name__}: {error}"
         if validate_group:
@@ -1610,22 +1807,10 @@ class PreparedHeadShardPullGemmSBHD(_ProjectionWidths):
             )
         if local_error is not None:
             raise ValueError(local_error)
-        up = self.runtime.up
-        rows = self.sequence * self.batch
-        # Rank chunks follow each other along S and rows are sequence-major,
-        # so the destination-major staging is the contiguous B=1 copy.
-        _run_prepared_pull(
-            self.runtime,
-            self.compiled,
-            lambda: self.runtime.stage_head_parallel(
-                head_x.view(1, up * rows, self.heads // up, self.head_dim)
-            ),
-        )
-        return self.output
 
 
 @dataclass
-class PreparedHeadShardPullGemmTHD(_ProjectionWidths):
+class PreparedHeadShardPullGemmTHD(_PreparedPull):
     """Reusable packed-THD pull-GEMM executable for a fixed token count.
 
     ``layout`` is ``None`` for the contiguous-slab contract (input rows in
@@ -1640,8 +1825,23 @@ class PreparedHeadShardPullGemmTHD(_ProjectionWidths):
     materialized_input: Tensor
     output_2d: Tensor
     compiled: object
+    plans: dict[int, _PullPlan]
     layout: THDLayout | None = None
     bias: Tensor | None = None
+
+    def __post_init__(self) -> None:
+        # Without a layout the destination-major staging is one contiguous
+        # copy, with one a row gather.
+        self._call = _PullCall(
+            self.runtime,
+            self.compiled,
+            self.plans,
+            rows=self.tokens,
+            in_features=self.in_features,
+            input_shape=self.input_shape,
+            source_view=None,
+            index=None if self.layout is None else self.layout.to_source_major_index,
+        )
 
     @property
     def input_shape(self) -> tuple[int, int, int]:
@@ -1657,12 +1857,7 @@ class PreparedHeadShardPullGemmTHD(_ProjectionWidths):
             self.tokens, self.out_features // self.head_dim, self.head_dim
         )
 
-    def __call__(
-        self,
-        head_x: Tensor,
-        *,
-        validate_group: bool = True,
-    ) -> Tensor:
+    def _validate(self, head_x: object, validate_group: bool) -> None:
         expected = (self.tokens, self.heads, self.head_dim)
         shape: tuple[int, int, int] | None = None
         local_error: str | None = None
@@ -1675,6 +1870,7 @@ class PreparedHeadShardPullGemmTHD(_ProjectionWidths):
                     "prepared THD pull-GEMM expects logical (T,H,D) "
                     f"{expected}, got {shape}"
                 )
+            _check_outside_arena(head_x, self.runtime, "head-parallel input")
         except Exception as error:
             local_error = f"{type(error).__name__}: {error}"
         if validate_group:
@@ -1696,23 +1892,6 @@ class PreparedHeadShardPullGemmTHD(_ProjectionWidths):
             )
         if local_error is not None:
             raise ValueError(local_error)
-        up = self.runtime.up
-        layout = self.layout
-
-        def stage() -> None:
-            if layout is None:
-                self.runtime.stage_head_parallel(
-                    head_x.view(1, up * self.tokens, self.heads // up, self.head_dim)
-                )
-            else:
-                self.runtime.stage_rows_indexed(
-                    rows=self.tokens,
-                    source=head_x.view(up * self.tokens, self.in_features // up),
-                    index=layout.to_source_major_index,
-                )
-
-        _run_prepared_pull(self.runtime, self.compiled, stage)
-        return self.output
 
 
 def prepare_headshard_pull_gemm_bshd(
@@ -1783,6 +1962,12 @@ def prepare_headshard_pull_gemm_bshd(
         ),
         validate_group=validate_group,
     )
+    up = runtime.up
+    staged_shape = (
+        (1, up * sequence, heads // up, head_dim)
+        if batch == 1
+        else (up, batch, sequence, heads // up, head_dim)
+    )
     return PreparedHeadShardPullGemm(
         runtime=runtime,
         weight=weight,
@@ -1793,6 +1978,7 @@ def prepare_headshard_pull_gemm_bshd(
         materialized_input=materialized_input,
         output_2d=output_2d,
         compiled=compiled,
+        plans=_pull_plans(runtime, batch * sequence, in_features, staged_shape),
         bias=bias,
     )
 
@@ -1857,6 +2043,8 @@ def prepare_headshard_pull_gemm_sbhd(
         metadata=metadata,
         validate_group=validate_group,
     )
+    up = runtime.up
+    staged_shape = (up * sequence, batch, heads // up, head_dim)
     return PreparedHeadShardPullGemmSBHD(
         runtime=runtime,
         weight=weight,
@@ -1867,6 +2055,7 @@ def prepare_headshard_pull_gemm_sbhd(
         materialized_input=materialized_input,
         output_2d=output_2d,
         compiled=compiled,
+        plans=_pull_plans(runtime, sequence * batch, in_features, staged_shape),
         bias=bias,
     )
 
@@ -1957,6 +2146,8 @@ def prepare_headshard_pull_gemm_thd(
         ),
         validate_group=validate_group,
     )
+    up = runtime.up
+    staged_shape = (up * tokens, heads // up, head_dim)
     return PreparedHeadShardPullGemmTHD(
         runtime=runtime,
         weight=weight,
@@ -1966,6 +2157,7 @@ def prepare_headshard_pull_gemm_thd(
         materialized_input=materialized_input,
         output_2d=output_2d,
         compiled=compiled,
+        plans=_pull_plans(runtime, tokens, in_features, staged_shape),
         layout=layout,
         bias=bias,
     )

@@ -67,7 +67,7 @@ def _supported_device_count() -> int:
     return torch.cuda.device_count()
 
 
-def _run(up: int, bias: bool, shape_args: str) -> None:
+def _torchrun(up: int, script: str, arguments: list[str], marker: str) -> None:
     if _supported_device_count() < up:
         pytest.skip(f"needs {up} supported GPUs")
     command = [
@@ -76,18 +76,26 @@ def _run(up: int, bias: bool, shape_args: str) -> None:
         "torch.distributed.run",
         "--standalone",
         f"--nproc-per-node={up}",
-        "tests/run_distributed_correctness.py",
+        script,
         "--up",
         str(up),
-        *shape_args.split(),
-        *(["--bias"] if bias else []),
+        *arguments,
     ]
     completed = subprocess.run(
         command, cwd=REPO, capture_output=True, text=True, timeout=1800
     )
     output = completed.stdout + completed.stderr
     assert completed.returncode == 0, output[-6000:]
-    assert "[CORRECTNESS_RESULT]" in completed.stdout, output[-6000:]
+    assert marker in completed.stdout, output[-6000:]
+
+
+def _run(up: int, bias: bool, shape_args: str) -> None:
+    _torchrun(
+        up,
+        "tests/run_distributed_correctness.py",
+        [*shape_args.split(), *(["--bias"] if bias else [])],
+        "[CORRECTNESS_RESULT]",
+    )
 
 
 @pytest.mark.parametrize(("heads", "up", "bias"), CASES)
@@ -100,3 +108,8 @@ def test_rectangular_distributed_correctness(
     shape_args: str, up: int, bias: bool
 ) -> None:
     _run(up, bias, shape_args)
+
+
+@pytest.mark.parametrize("up", (2, 4, 8))
+def test_back_to_back(up: int) -> None:
+    _torchrun(up, "tests/run_back_to_back.py", [], "[BACK_TO_BACK_RESULT]")

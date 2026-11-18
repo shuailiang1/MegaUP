@@ -2676,7 +2676,12 @@ class PeerWriteLaunch:
 
     def __call__(self, A: Tensor) -> None:
         self.check(A)
-        A_p = A.permute(1, 2, 0) if A.ndim == 3 else A
+        self.run(A.permute(1, 2, 0) if A.ndim == 3 else A)
+
+    def run(self, A_p: Tensor) -> None:
+        """Launch on ``A_p``, the ``(M, K[, L])`` view of an ``A`` that
+        passes :meth:`check`; ``A_p`` itself is not checked."""
+
         self.compiled_fn(
             A_p,
             self.B_p,

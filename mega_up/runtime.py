@@ -119,6 +119,12 @@ class MegaUPRuntime:
     The arena holds ``max_rows * hidden`` elements per rank. An operation
     exchanging ``rows`` rows of ``width`` elements fits when
     ``rows * width <= max_rows * hidden``; ``width`` defaults to ``hidden``.
+
+    An operation writes its range of the arenas, crosses one barrier and then
+    reads the range. Consecutive operations take disjoint ranges whenever
+    they fit side by side, so that barrier also shows that every rank has
+    finished reading the previous operation's range; otherwise
+    :meth:`place` crosses an extra barrier first.
     """
 
     group: dist.ProcessGroup
@@ -132,8 +138,15 @@ class MegaUPRuntime:
     up: int
     _leased: bool = field(default=False, init=False, repr=False)
     _lease_lock: Lock = field(default_factory=Lock, init=False, repr=False)
-    _completion_event: torch.cuda.Event | None = field(
+    # Stream of the latest operation; the next one is ordered after it.
+    _stream: torch.cuda.Stream | None = field(default=None, init=False, repr=False)
+    # Arena elements [begin, end) that the latest operation may still be
+    # reading on some rank.
+    _unconfirmed: tuple[int, int] | None = field(
         default=None, init=False, repr=False
+    )
+    _peer_tables: dict[int, Tensor] = field(
+        default_factory=dict, init=False, repr=False
     )
 
     @property
@@ -145,11 +158,23 @@ class MegaUPRuntime:
         return self.arena.device
 
     @property
+    def capacity(self) -> int:
+        """Arena elements per rank, ``max_rows * hidden``."""
+
+        return self.arena.numel()
+
+    @property
     def arena_nbytes(self) -> int:
         return self.arena.numel() * self.arena.element_size()
 
-    @contextmanager
-    def lease(self) -> Iterator["MegaUPRuntime"]:
+    def enter(self) -> torch.cuda.Stream:
+        """Start an operation on the current stream and return the stream.
+
+        The operation is ordered after everything the previous operation
+        enqueued, also when the two run on different streams. Pair with
+        :meth:`exit`.
+        """
+
         stream = torch.cuda.current_stream(self.device)
         with self._lease_lock:
             if self._leased:
@@ -158,17 +183,73 @@ class MegaUPRuntime:
                     "completed"
                 )
             self._leased = True
-            completion_event = self._completion_event
-        if completion_event is not None:
-            stream.wait_event(completion_event)
+        previous = self._stream
+        if previous is not None and previous != stream:
+            stream.wait_stream(previous)
+        self._stream = stream
+        return stream
+
+    def exit(self) -> None:
+        self._leased = False
+
+    @contextmanager
+    def lease(self) -> Iterator["MegaUPRuntime"]:
+        self.enter()
         try:
             yield self
         finally:
-            completion_event = torch.cuda.Event()
-            completion_event.record(stream)
-            with self._lease_lock:
-                self._completion_event = completion_event
-                self._leased = False
+            self.exit()
+
+    def place(self, footprint: int) -> int:
+        """Return the arena element offset of the next operation, which uses
+        ``footprint`` elements per rank, and record its range.
+
+        The range is disjoint from the previous operation's when both fit
+        side by side (at the two ends of the arena); otherwise this crosses
+        a barrier, which shows that every rank has finished reading the
+        previous range, and returns 0.
+        """
+
+        previous = self._unconfirmed
+        if previous is None or footprint <= previous[0]:
+            offset = 0
+        elif previous[1] <= self.capacity - footprint:
+            offset = self.capacity - footprint
+        else:
+            self.barrier()
+            offset = 0
+        self._unconfirmed = (offset, offset + footprint)
+        return offset
+
+    def settle(self) -> None:
+        """Cross a barrier if a previous operation's range is unconfirmed, so
+        that the whole arena may be overwritten."""
+
+        if self._unconfirmed is not None:
+            self.barrier()
+            self._unconfirmed = None
+
+    def offsets(self, footprint: int) -> tuple[int, ...]:
+        """Every offset :meth:`place` can return for ``footprint``."""
+
+        high = self.capacity - footprint
+        return (0,) if high <= 0 else (0, high)
+
+    def peer_table(self, offset: int = 0) -> Tensor:
+        """Device table of the peer arena addresses at element ``offset``."""
+
+        if offset == 0:
+            return self.peer_address_table
+        table = self._peer_tables.get(offset)
+        if table is None:
+            step = offset * self.arena.element_size()
+            table = torch.tensor(
+                [peer.data_ptr() + step for peer in self.peer_buffers],
+                dtype=torch.uint64,
+                device=self.device,
+            )
+            self._peer_tables[offset] = table
+        return table
 
     def barrier(self) -> None:
         _barrier(self.handle)
@@ -187,36 +268,46 @@ class MegaUPRuntime:
                 f"max_rows*hidden={self.max_rows}*{self.hidden} elements per rank"
             )
 
-    def slots(self, rows: int, width: int | None = None) -> Tensor:
-        """``[UP, rows, width/UP]`` view of the densely packed arena slots.
+    def _check_offset(self, offset: int, footprint: int) -> None:
+        if offset < 0 or offset + footprint > self.capacity:
+            raise ValueError(
+                f"{footprint} elements at offset {offset} exceed the arena of "
+                f"{self.capacity} elements per rank"
+            )
 
-        Slot ``p`` starts at element ``p * rows * width/UP``. Peer writes
-        receive into it source-major and pulls stage into it
+    def slots(self, rows: int, width: int | None = None, offset: int = 0) -> Tensor:
+        """``[UP, rows, width/UP]`` view of the densely packed arena slots
+        that start at element ``offset``.
+
+        Slot ``p`` starts at element ``offset + p * rows * width/UP``. Peer
+        writes receive into it source-major and pulls stage into it
         destination-major, so receiving and staging are contiguous copies.
         """
 
         width = self.hidden if width is None else int(width)
         self.check_capacity(rows, width)
+        self._check_offset(offset, rows * width)
         shard = width // self.up
         return (
             self.arena.view(-1)
-            .narrow(0, 0, self.up * rows * shard)
+            .narrow(0, offset, self.up * rows * shard)
             .view(self.up, rows, shard)
         )
 
     def remote_write_views(
-        self, rows: int, width: int | None = None
+        self, rows: int, width: int | None = None, offset: int = 0
     ) -> tuple[Tensor, ...]:
         """Return this source rank's slot in every peer arena.
 
         Peer-write receives are source-major: ``[source_rank, B*S, width/UP]``
-        in the densely packed slots of :meth:`slots`.
+        in the densely packed slots of :meth:`slots` at ``offset``.
         """
 
         width = self.hidden if width is None else int(width)
         self.check_capacity(rows, width)
+        self._check_offset(offset, rows * width)
         source_numel = rows * (width // self.up)
-        source_offset = self.local_rank * source_numel
+        source_offset = offset + self.local_rank * source_numel
         return tuple(
             peer.view(-1)
             .narrow(0, source_offset, source_numel)
@@ -279,6 +370,7 @@ class MegaUPRuntime:
             source_major.permute(1, 0, 2, 3, 4)
         )
         self.barrier()
+        self._unconfirmed = None
         return out
 
     def _check_row_index(self, index: Tensor, rows: int) -> None:
@@ -334,6 +426,7 @@ class MegaUPRuntime:
             out=out.view(total, shard),
         )
         self.barrier()
+        self._unconfirmed = None
         return out
 
     def stage_rows_indexed(
@@ -364,6 +457,7 @@ class MegaUPRuntime:
                 f"device with UP*rows={total} rows"
             )
         shard = int(source.shape[1])
+        self.settle()
         torch.index_select(
             source,
             0,
@@ -396,6 +490,7 @@ class MegaUPRuntime:
         sequence = global_sequence // self.up
         rows = batch * sequence
         width = self.up * shard_heads * head_dim
+        self.settle()
         self.slots(rows, width).view(
             self.up,
             batch,
@@ -419,6 +514,7 @@ class MegaUPRuntime:
         """Prevent arena reuse until every peer pull has completed."""
 
         self.barrier()
+        self._unconfirmed = None
 
 
 # One runtime per process group and ``hidden``.

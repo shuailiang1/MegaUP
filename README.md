@@ -109,8 +109,7 @@ routes every 64-column subtile on its own. An odd number of 256-wide N tiles
   `>=12.9,<14`. Tested combinations: CUTLASS DSL 4.4.2 with apache-tvm-ffi
   0.1.8, 0.1.9 and 0.1.15, and CUTLASS DSL 4.8.1 (`nvidia-cutlass-dsl[cu13]`
   for CUDA 13) with apache-tvm-ffi 0.1.15. DSL 4.8.1 needs apache-tvm-ffi
-  0.1.10 or newer and has been validated for U = 2 and 4 (see
-  [Correctness](#correctness)); the DSL releases in between were not run.
+  0.1.10 or newer; the DSL releases in between were not run.
 - Contiguous BF16 tensors; a bias must be 16-byte aligned.
 
 The first peer-write compilation temporarily installs, then restores, a
@@ -344,22 +343,26 @@ projection and `hidden = F` for the output projection); a repeated call with
 the `hidden` of an existing runtime returns that runtime and has to repeat
 its `max_rows`. Both kernels use densely packed slots (slot `p` at
 `p * rows * w/U`): peer writes land source-major, pull inputs are staged
-destination-major. Every operation follows the same protocol:
+destination-major. Every operation writes its range of the arenas (the
+peer-write kernel writes into the peers', a pull stages into its own), crosses
+one symmetric barrier and then reads the range (the peer-write copies the
+received rows into ordinary CUDA memory, so no returned tensor aliases the
+arena; the pull kernel reads the peers'). Consecutive operations take
+disjoint ranges at the two ends of the arena whenever both fit side by side,
+so the barrier of an operation also shows that every rank has finished
+reading the previous operation's range. When they do not fit, for example
+when an operation fills the arena, an extra barrier comes first. Sizing the
+arena for twice the largest operation therefore keeps every operation at one
+barrier.
 
-1. peer writes or peer reads complete, then a symmetric barrier;
-2. the result is copied into ordinary CUDA memory (no returned tensor aliases
-   the arena);
-3. a second barrier before the arena is reused.
+Operations on a runtime are not reentrant, and an operation issued on another
+CUDA stream than the previous one is ordered after everything the previous
+operation enqueued.
 
-A non-reentrant lease with completion events keeps the arena from being reused
-while earlier work on another stream is still running.
-
-A prepared call checks its input against the prepared shape, takes the lease
-and enqueues the kernel, the barriers and the layout copy. On the benchmark
-node at U = 8 that costs about 0.11 ms of host time for the peer-write and
-0.21 ms for the pull, independent of the token count. The one-shot
-peer-write, which also validates and binds the weight and the arena slots,
-takes about 0.47 ms.
+A prepared call checks its input against the prepared shape and enqueues the
+kernel, the barrier(s) and the layout copy. On the benchmark node at U = 8
+that costs about 0.04 ms of host time for either kernel, independent of the
+token count.
 
 ## Correctness
 
@@ -367,7 +370,8 @@ takes about 0.47 ms.
 | --- | --- | --- |
 | Layout and shape rules (CPU) | `pytest tests/test_layout.py tests/test_shapes.py` | BSHD/SBHD/THD permutations, the shape rule, tile rotation, pull lane/ticket/chunk selection |
 | Distributed correctness | `torchrun --standalone --nproc-per-node=U tests/run_distributed_correctness.py --up U --heads H [--peer-out-heads E] [--pull-in-heads P] [--pull-out-heads Q] [--runtime-per-width] [--bias]` | both kernels through the one-shot and the prepared APIs (a prepared executable is called on two different inputs), square or rectangular weights (peer-write `[E*D, H*D]`, pull `[Q*D, P*D]`), one shared runtime or one runtime per exchanged width, BSHD, SBHD and THD (contiguous and split-sample), bias, collective rejection of rank-local errors |
-| The same, as pytest | `pytest -m gpu tests/test_distributed.py` | a matrix of square and rectangular weights, U and bias; cases with too few GPUs are skipped |
+| Back-to-back operations | `torchrun --standalone --nproc-per-node=U tests/run_back_to_back.py --up U` | a seeded sequence of peer-write and pull calls of five shapes (some consecutive pairs share the arena side by side, some do not) without host synchronization, with random GPU delays on ranks after barriers and stream switches; every output must equal the same call run in isolation bit for bit |
+| The same, as pytest | `pytest -m gpu tests/test_distributed.py` | a matrix of square and rectangular weights, U and bias, and the back-to-back test at U = 2, 4, 8; cases with too few GPUs are skipped |
 | Epilogue under SM contention (1 GPU) | `python tests/run_pull_gemm_contention.py --hidden 5120 [--out-features N] --up 8 --contention [--bias]` | pull-GEMM output bit-stable across calls while other kernels share the SMs |
 
 The distributed runner compares against explicit PyTorch references
@@ -416,10 +420,10 @@ Results on 8-GPU nodes of one type (PyTorch 2.13, CUDA 13.2), with CUTLASS DSL
   shape). These are exactly the reference outputs the fused kernels differ
   from, and both kernels reproduce the rows of the 4096-row cuBLAS result bit
   for bit.
-- CUTLASS DSL 4.8.1 (four GPUs, so U = 2 and 4 only): hidden 1280, 2304 and
-  8192 at U = 2 and 4096 at U = 4, and the U = 2 and U = 4 rectangular
-  configurations above, with a shared runtime and with one runtime per width
-  (12 runs). The outcome is the same as with 4.4.2, including the small-M
+- CUTLASS DSL 4.8.1: hidden 1280, 2304 and 8192 at U = 2, 4096 at U = 4 and
+  2048 and 5120 at U = 8, and all rectangular configurations above, with a
+  shared runtime and with one runtime per width (19 runs). The outcome is the
+  same as with 4.4.2 on the same node, check for check, including the small-M
   reference outputs.
 - Contention: 200 calls each at hidden 2304/U=2, 4096/U=8, 5120/U=8 and
   8192/U=2, with and without bias, and for the rectangular pulls 3072x4096
@@ -447,7 +451,7 @@ elementwise contention and 72/200 under mixed contention at hidden 2048.
 ## Performance
 
 Setup: one 8-GPU node with NVLink and no other workload, CUTLASS DSL 4.4.2
-(no performance numbers were measured with 4.8.1),
+(for 4.8.1 see [CUTLASS DSL 4.8.1](#cutlass-dsl-481)),
 `benchmarks/bench_bshd.py` with the packed THD layout and 65,536 tokens per
 rank, 10 warmups and 40 measured iterations. Every configuration ran twice,
 back to back: with the SM clocks of the used GPUs locked to one frequency
@@ -567,6 +571,24 @@ A pull with a narrow input (`K = 1024` at U = 8, 128-column shards, for
 example the data gradient of a grouped-query K/V projection) adds 0.12 ms,
 about what the square 2048 pulls add, to a GEMM of only 0.36 ms; 32-row pull
 tickets did not shorten it.
+
+### CUTLASS DSL 4.8.1
+
+The kernels compiled by CUTLASS DSL 4.8.1 take the same GPU time as those
+compiled by 4.4.2. On one GPU, with local buffers as peers and eight
+back-to-back launches per timing interval, the pull kernel took 0.45 ms with
+4.8.1 and 0.46 ms with 4.4.2 at hidden 2048, and 2.66 and 2.69 ms at 5120
+(65,536 rows); the peer-write kernels agreed within 0.2%. Both kernels are
+launched through TVM-FFI; a pull launch takes about 0.009 ms of host time
+with 4.8.1 and 0.007 ms with 4.4.2.
+
+In the 8-GPU benchmark on a third node at the default clocks, the twelve
+configurations of the table above and 6144x2048 for both kernels at U = 4
+ran with both versions back to back, twice. Over the 26 kernel and shape
+combinations, the kernel / GEMM ratio with 4.8.1 was 0.97-1.04x the ratio
+with 4.4.2 (median 1.00x). The 4.4.2 ratios on that node were within 0.04 of
+the table above; 6144x2048 at U = 4 took 1.19x (peer-write) and 1.16x (pull)
+the GEMM.
 
 ### End to end
 
