@@ -315,16 +315,23 @@ leaves idle or waiting:
   dense input with per-lane vector loads (256-, 128- or 64-bit lanes, the
   widest that tiles the shard), keeps about 384 BF16 elements per lane in
   registers between the loads and the stores, and then adds one to the
-  release-ordered ready count of the ticket's 128-row tile.
+  release-ordered ready count of the ticket's 128-row tile. It takes its
+  next ticket only then: a ticket reserved while the current one was copied
+  waited for its warp although other warps were free, which delayed the last
+  rows of a short queue (2-3% of a call at 1,024 and 2,048 tokens per rank).
 - A rank copies a ticket peer by peer and starts at its own shard, so the
   ranks do not all read from the same peer at the same moment.
 - Three kinds of warps pull. The warp that the peer-write kernel leaves idle
   pulls until the queue is empty. The A/B load warp waits for a tile's ready
   count before it issues the tile's loads, and pulls tickets instead of
   spinning while rows are missing. With at most ten 256-wide N tiles, the
-  epilogue warps also pull while they wait for an accumulator: such narrow
-  outputs are bound by the pull at large M, whereas with more N tiles the
-  epilogue warps' pulling only delayed the epilogue.
+  scheduler warps also pull while they wait for their next hand-off (the
+  hand-off slot becoming free in the scheduler CTA, the next tile arriving in
+  the other CTA): such narrow outputs are bound by the pull, whereas with more
+  N tiles the scheduler warps' pulling delayed the hand-off. Letting the
+  epilogue warps pull instead, while they wait for an accumulator, was 2%
+  slower in the median over the narrow outputs measured, but up to 10% faster
+  for 2048x8192; the choice is not tuned per shape.
 - Tiles are visited M-major (every N tile of an M tile before the next M
   tile), so the rows pulled first are consumed first.
 - With dynamic tile scheduling, one cluster is launched per tile and a running
@@ -645,74 +652,115 @@ token counts:
 
 The numbers below compare the new pull kernel with the 0.3.0 pull kernel
 (`MEGA_UP_PULL_IMPL=legacy`). Both were compiled in one process, each with a
-runtime and a prepared executable of its own, so both use this version's
-per-call path. They were timed in one rotating loop together with the PyTorch
-pipeline and the dense GEMM: every sample starts after a host synchronization
-and is the maximum over the ranks, and the numbers are medians. Nodes of the
-type used above, default clocks, CUTLASS DSL 4.4.2, packed THD, no bias. In
-every configuration the outputs of the two kernels were bitwise equal.
+process group, a runtime and a prepared executable of its own, so both use
+this version's per-call path. Six paths were timed in one loop: the PyTorch
+pipeline, the dense GEMM and, for each kernel, the prepared call and the
+kernel alone. Every sample starts after a host synchronization and is the
+maximum over the ranks. The order of the paths is drawn anew for every
+iteration, the same on all ranks, because the time of a path depends on the
+path before it: at 2,048 tokens per rank and U = 8, a prepared call took
+0.03-0.04 ms longer after the PyTorch pipeline than after another prepared
+call, so a fixed order favours the paths that never follow the pipeline. For
+the same reason the speedups over the PyTorch pipeline in this section hold
+for this loop and are not comparable with the tables above. The matrix ran
+twice; every number is the geometric mean of the two runs' medians. Between
+the runs, the ratio of the two kernels' call times differed by 0.8% in the
+median, by 2.9% at the 90th percentile and by at most 8.6%.
 
-Token count, U = 8, on a node with no other workload. Each cell shows the
-pull API's speedup over the PyTorch pipeline and, in parentheses, the time of
-the call relative to the same call with the 0.3.0 kernel:
+One 8-GPU node of the type used above with no other workload, default clocks,
+CUTLASS DSL 4.4.2, packed THD, no bias. The 176 configurations are the square
+weights from 2048 to 8192 at 1,024 to 150,000 tokens per rank and U = 2, 4
+and 8, and seven rectangular pulls (4096x12288, 5120x6144, 8192x10240,
+2048x8192, 4096x1024, 4096x4608 and 3072x4096) at 1,024 to 65,536 tokens per
+rank, each at one to three of these U. In every configuration the outputs of
+the two kernels and of the PyTorch pipeline were bitwise equal.
 
-| tokens / rank | hidden 5120 | hidden 4096 |
-| ---: | ---: | ---: |
-| 2048 | 1.33x (0.77) | 1.56x (0.82) |
-| 4096 | 1.51x (0.77) | 1.65x (0.84) |
-| 8192 | 1.64x (0.81) | 1.77x (0.89) |
-| 16384 | 1.65x (0.85) | 1.83x (0.92) |
-| 32768 | 1.86x (0.87) | 2.01x (0.92) |
-| 65536 | 1.88x (0.89) | 2.12x (0.93) |
-| 100000 | 1.92x (0.91) | 2.12x (0.93) |
-| 150000 | 1.89x (0.93) | 2.11x (0.93) |
+Token count, U = 8: the pull API's speedup over the PyTorch pipeline with
+either kernel, and the time of the call with the new kernel relative to the
+call with the 0.3.0 kernel:
 
-From 16,384 tokens per rank on, the new kernel alone took 0.92-1.02x the
-dense GEMM in these runs and the 0.3.0 kernel 0.98-1.16x. At hidden 2048 /
-U = 8 on another idle node, from 2,048 to 65,536 tokens per rank, the API was
-1.62-2.11x faster than the PyTorch pipeline and the call took 0.77-0.94x the
-time of the call with the 0.3.0 kernel.
+| tokens / rank | hidden 5120: 0.3.0 kernel | new kernel | call time, new / 0.3.0 | hidden 4096: 0.3.0 kernel | new kernel | call time, new / 0.3.0 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1024 | 1.29x | 1.40x | 0.92 | 1.60x | 1.63x | 0.98 |
+| 2048 | 1.13x | 1.34x | 0.84 | 1.50x | 1.52x | 0.98 |
+| 4096 | 1.21x | 1.48x | 0.82 | 1.46x | 1.51x | 0.97 |
+| 8192 | 1.37x | 1.62x | 0.85 | 1.62x | 1.67x | 0.97 |
+| 16384 | 1.46x | 1.67x | 0.87 | 1.69x | 1.80x | 0.94 |
+| 32768 | 1.64x | 1.86x | 0.88 | 1.84x | 1.95x | 0.94 |
+| 65536 | 1.68x | 1.87x | 0.90 | 1.95x | 2.09x | 0.93 |
+| 150000 | 1.76x | 1.91x | 0.92 | 2.00x | 2.11x | 0.95 |
 
-Small token counts, on a third idle node: the output projection and the data
-gradient of a fused QKV projection (pulls with `W` = `[hidden, H_q*D]` and
-`[hidden, (H_q + 2*H_kv)*D]`) of six attention geometries (hidden 4096 to
-8192, 32 or 64 query heads, 2 to 32 key/value heads, D = 128) at 2,048 to
-8,192 tokens per rank and U = 2, 4 and 8, 128 configurations in all. The call
-took 0.64-0.92x the time of the call with the 0.3.0 kernel (median 0.85x),
-and its speedup over the PyTorch pipeline rose from 0.85-1.28x to 1.26-1.56x
-at 2,048 tokens and from 1.14-1.69x to 1.46-1.88x at 8,192 tokens.
+From 16,384 tokens per rank on, the new kernel alone took 1.00-1.05x the
+dense GEMM in these rows and the 0.3.0 kernel 1.05-1.20x.
 
-At 65,536 tokens per rank on that node (15 configurations: square weights
-from 2048 to 8192 and the pulls 2048x8192, 4096x6144 and 4096x1024, at
-U = 2, 4 and 8), the call took 0.88-0.98x the time of the call with the 0.3.0
-kernel. The kernel alone took 0.88-0.98x, except for the two narrowest
-weights at U = 4 (1.00-1.01x).
+All configurations, by output width (minimum to maximum, median in
+parentheses):
 
-Narrow outputs at U = 2 and 4 gain least. In token sweeps at hidden below
-3072 (2,048 to 150,000 tokens per rank, measured while another job used
-other GPUs of the node), the call took 0.86-1.01x the time of the call with
-the 0.3.0 kernel, but the kernel alone took 0.93-1.07x: at U = 4 between
-8,192 and 16,384 tokens the new kernel alone was 4-8% slower, on two nodes.
+| output width N | U | call time, new / 0.3.0 kernel | kernel alone, new / 0.3.0 | API vs PyTorch, 0.3.0 kernel | API vs PyTorch, new kernel |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 3072 and wider | 2, 4, 8 | 0.73-0.99 (0.91) | 0.69-1.03 (0.90) | 0.97-2.17x | 1.27-2.40x |
+| below 3072 | 8 | 0.80-0.99 (0.94) | 0.79-1.02 (0.94) | 1.15-2.30x | 1.31-2.42x |
+| below 3072 | 4 | 0.93-1.03 (0.97) | 0.95-1.09 (0.98) | 1.21-2.45x | 1.18-2.47x |
+| below 3072 | 2 | 0.88-1.03 (0.97) | 0.86-1.14 (0.98) | 1.39-2.21x | 1.45-2.40x |
 
-The peer-write kernel was compared with release 0.3.0 before the scheduler
-change described under [Head-shard pull GEMM](#head-shard-pull-gemm), for the
-fused QKV projection and the data gradient of the output projection of the
-same six geometries (128 configurations at 2,048 to 8,192 tokens per rank).
-The call took 0.74-0.99x the time of the 0.3.0 call (median 0.93x), its
-speedup over the PyTorch pipeline rose from 1.00-1.47x to 1.21-1.65x at 2,048
-tokens and from 1.48-1.85x to 1.53-1.91x at 8,192 tokens, and the kernel
-alone took 0.99-1.03x. At 65,536 tokens per rank (15 configurations) the
-kernel alone took 1.00-1.01x. The peer-write kernel has not been benchmarked
-again after that change.
+With outputs of 3072 columns and more, the call with the new kernel was
+faster than the call with the 0.3.0 kernel in all 128 configurations. With
+narrower outputs it was 2-3% slower in 6 of 48 configurations, all with
+U = 2 or 4: four at 1,024 tokens per rank, and 2048x2048 with U = 2 at 2,048
+and at 8,192 tokens per rank. Narrow outputs are bound by the pull, and at
+1,024 and 2,048 tokens per rank the new kernel alone took up to 1.14x the
+time of the 0.3.0 kernel.
+
+Against the PyTorch pipeline, the same loop was also run once outside this
+matrix with the new kernel: at 128, 256 and 512 tokens per rank (the square
+weights above and nine rectangular pulls, 90 configurations), for pulls with
+a narrow input (K = 256, 512 and 1024, outputs of 2048 to 8192 columns, 1,024
+to 65,536 tokens per rank, 32 configurations), with a bias (24 configurations)
+and for square weights of 1024 to 1536 columns (24 configurations). Over
+these and the matrix, 346 configurations in all, the pull API was faster than
+the PyTorch pipeline in every measurement, by 1.14x (8192x256, U = 2, 65,536
+tokens per rank) to 2.51x; with the 0.3.0 kernel, three configurations
+measured 0.94-0.99x. The peer-write API was faster in all 132 configurations
+measured in this way (weights from 1024x1024 to 15360x5120, 128 to 65,536
+tokens per rank, U = 2, 4 and 8), by 1.23x to 2.72x. The outputs were bitwise
+equal to the pipeline's except at 128 tokens per rank for the 4096x12288 pull
+and the 1024x4096 peer-write, where they equal the same rows of a 4,096-row
+cuBLAS call (see "Small M" under [Correctness](#correctness)).
+
+All these calls cross one barrier, and the smallest margin over the pipeline
+in any of these measurements was 0.025 ms. With an arena that one operation
+fills, a call crosses two barriers and took 0.006-0.014 ms longer: six pulls
+and two peer-writes measured in this way, including those with the smallest
+margins, were 1.10-1.31x and 1.11-1.14x faster than the pipeline. The
+one-shot wrappers, which prepare on every call, were not measured.
+
+The scheduler change is shared with the peer-write kernel. With the two
+orders compiled side by side and timed once in such a loop (17
+configurations: weights from 2048x2048 to 12288x4096 with K from 1024 to
+5120, U = 2, 4 and 8, 2,048 to 65,536 tokens per rank), the peer-write call
+took 0.93-1.01x and the kernel alone 0.96-1.04x the time with the 0.3.0
+order, and both stayed within 1% at 65,536 tokens per rank.
+
+Against release 0.3.0 as a whole, the peer-write kernel was measured before
+that change, with the two versions in separate processes that time the paths
+in the same fixed rotation: the fused QKV projection and the data gradient of
+the output projection of six attention geometries (hidden 4096 to 8192, 32 or
+64 query heads, 2 to 32 key/value heads, D = 128), 128 configurations at
+2,048 to 8,192 tokens per rank. The call took 0.74-0.99x the time of the
+0.3.0 call (median 0.93x), its speedup over the PyTorch pipeline rose from
+1.00-1.47x to 1.21-1.65x at 2,048 tokens and from 1.48-1.85x to 1.53-1.91x at
+8,192 tokens, and the kernel alone took 0.99-1.03x; at 65,536 tokens per rank
+(15 configurations) the kernel alone took 1.00-1.01x.
 
 Correctness of this version: `pytest -m gpu tests/test_distributed.py` passes
 with CUTLASS DSL 4.4.2 (the matrix of weights, U and bias, and the
 back-to-back test at U = 2, 4 and 8), the back-to-back test also passes with
 DSL 4.8.1, and the contention test reports zero changed outputs for the new
-pull kernel at hidden 2048 / U = 8, with and without bias, and at 5120 /
-U = 8. In the token sweeps above, the outputs were also bitwise equal to the
-PyTorch pipeline's. The larger matrix under [Correctness](#correctness) was
-run with release 0.3.0 and has not been repeated.
+pull kernel in eleven configurations (hidden 2048 to 5120 and the pulls
+3072x4096, 2048x8192, 4096x1024, 1280x4096 and 6144x2048, at U = 2, 4 and 8,
+with and without bias, under elementwise and mixed contention). The larger
+matrix under [Correctness](#correctness) was run with release 0.3.0 and has
+not been repeated.
 
 ### End to end
 
@@ -740,10 +788,10 @@ slowest GPU.
 - Widths: the exchanged width follows the shape rule above, and the pull
   output width must be a multiple of 256 (a 2880-wide output projection is not
   supported; a 2880-wide peer-write input is).
-- A pull with a narrow input pays a roughly fixed cost on a short GEMM: at
-  `K = 512` (4096x512, U = 4) the 0.3.0 kernel took 1.56x the GEMM and the API
-  was no faster than the PyTorch pipeline; this case has not been measured
-  with the new pull kernel.
+- A pull with a narrow input and a wide output gains least. At 65,536 tokens
+  per rank, 8192x256 at U = 2 was 1.14x faster than the PyTorch pipeline (the
+  kernel took 1.09x the GEMM) and 4096x512 at U = 4 1.60x (1.04x the GEMM);
+  with the 0.3.0 kernel these calls measured 0.94x and 1.34x.
 - BF16 only; no FP8.
 - One node: U in {2, 4, 8} over NVLink.
 - Forward-only host APIs; no autograd integration.

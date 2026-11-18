@@ -78,7 +78,7 @@ from .peer_write_gemm import (
     mlir_namedtuple,
 )
 
-IMPLEMENTATION_REVISION = "headshard-pull-v10-peer-major-pull"
+IMPLEMENTATION_REVISION = "headshard-pull-v12-no-ticket-reservation"
 LEGACY_IMPLEMENTATION_REVISION = "headshard-pull-v7-deep-narrow-tickets"
 
 WARP_SIZE = 32
@@ -2576,10 +2576,10 @@ class PullParams(ParamsBase):
 PULL_LANE_ELEMENTS_IN_FLIGHT = 384
 PULL_TICKET_BYTES = WARP_SIZE * PULL_LANE_ELEMENTS_IN_FLIGHT * 2
 # Up to this many N tiles per row of tiles, a tile's GEMM is short enough that
-# the kernel is bound by the pull at large M; the epilogue warps then pull too
-# while they wait for an accumulator. With more N tiles their pulling only
-# delays the epilogue.
-PULL_EPILOGUE_HELP_MAX_N_TILES = 10
+# the kernel is bound by the pull; the scheduler warps then pull too while
+# they wait for their next hand-off. With more N tiles their pulling only
+# delays the hand-off.
+PULL_HELP_MAX_N_TILES = 10
 
 
 def _cooperative_rows_per_ticket(k: int) -> int:
@@ -2597,7 +2597,7 @@ class HeadShardPullGemm(PeerWriteGemm):
     The GEMM warp that the peer-write kernel leaves idle pulls tickets until
     the queue is empty; the A/B load warp pulls tickets instead of spinning
     while its next tile's rows are missing, and for narrow outputs the
-    epilogue warps do the same while they wait for an accumulator. Each
+    scheduler warps do the same while they wait for their next hand-off. Each
     ticket gathers its rows from all peers with vector loads (not TMA, which
     the GEMM uses) and adds one to its 128-row tile's ready count. ``out`` is
     the epilogue's only peer output and lives on this GPU, so the GEMM core
@@ -2613,7 +2613,7 @@ class HeadShardPullGemm(PeerWriteGemm):
         rows_per_ticket: int,
         elements_per_lane: int,
         n_tiles: int,
-        help_epilogue: bool,
+        help_scheduler: bool,
     ) -> None:
         super().__init__(
             cutlass.Float32,
@@ -2627,7 +2627,7 @@ class HeadShardPullGemm(PeerWriteGemm):
         self.pull_rows_per_ticket = rows_per_ticket
         self.pull_elements_per_lane = elements_per_lane
         self.n_tiles = n_tiles
-        self.help_epilogue = help_epilogue
+        self.help_scheduler = help_scheduler
 
     def mainloop_to_underlying_arguments(self, args):
         return PullParams(
@@ -2854,29 +2854,6 @@ class HeadShardPullGemm(PeerWriteGemm):
         self, params, acc_pipeline, acc_consumer_state, tile_coord_mnkl
     ) -> None:
         lane_idx = cute.arch.lane_idx()
-        if cutlass.const_expr(self.help_epilogue):
-            # Pull tickets until this accumulator is ready.
-            full = cute.arch.shuffle_sync(
-                cutlass.Int32(acc_pipeline.consumer_try_wait(acc_consumer_state)),
-                offset=0,
-            )
-            if full == cutlass.Int32(0):
-                # The peers' staged rows are visible once the preceding
-                # launch (the barrier) has completed.
-                if cutlass.const_expr(self.use_pdl):
-                    cute.arch.griddepcontrol_wait()
-                state = self._pull_state(params, lane_idx)
-                _, _, _, cursor_ptr, num_tickets = state
-                ticket = self._take_ticket(cursor_ptr, num_tickets, lane_idx, True)
-                while ticket < num_tickets:
-                    self._pull_ticket(params, state, ticket, lane_idx)
-                    full = cute.arch.shuffle_sync(
-                        cutlass.Int32(acc_pipeline.consumer_try_wait(acc_consumer_state)),
-                        offset=0,
-                    )
-                    ticket = num_tickets
-                    if full == cutlass.Int32(0):
-                        ticket = self._take_ticket(cursor_ptr, num_tickets, lane_idx, True)
         acc_pipeline.consumer_wait(acc_consumer_state)
         if cutlass.const_expr(params.trace is not None):
             tile_m = self.cta_tile_shape_mnk[0]
@@ -2894,6 +2871,24 @@ class HeadShardPullGemm(PeerWriteGemm):
                     + tile_coord_mnkl[1]
                 )
                 params.trace[slot] = _globaltimer()
+
+    @cute.jit
+    def mainloop_wait_sched(self, params, tile_scheduler, is_scheduler_warp) -> None:
+        if cutlass.const_expr(self.help_scheduler):
+            # The scheduler warp pulls tickets until its next hand-off: the
+            # slot becoming free (scheduler CTA) or the next tile arriving.
+            lane_idx = cute.arch.lane_idx()
+            ready = tile_scheduler.try_next(is_scheduler_warp)
+            if ready == cutlass.Int32(0):
+                state = self._pull_state(params, lane_idx)
+                _, _, _, cursor_ptr, num_tickets = state
+                ticket = self._take_ticket(cursor_ptr, num_tickets, lane_idx, True)
+                while ticket < num_tickets:
+                    self._pull_ticket(params, state, ticket, lane_idx)
+                    ready = tile_scheduler.try_next(is_scheduler_warp)
+                    ticket = num_tickets
+                    if ready == cutlass.Int32(0):
+                        ticket = self._take_ticket(cursor_ptr, num_tickets, lane_idx, True)
 
     @cute.jit
     def mainloop_warp(self, params, smem) -> None:
@@ -2916,11 +2911,11 @@ class HeadShardPullGemm(PeerWriteGemm):
         _, _, _, cursor_ptr, num_tickets = state
         ticket = self._take_ticket(cursor_ptr, num_tickets, lane_idx, False)
         while ticket < num_tickets:
-            # Taking the next ticket first overlaps the queue's atomic with
-            # this ticket's loads.
-            next_ticket = self._take_ticket(cursor_ptr, num_tickets, lane_idx, False)
+            # The next ticket is taken only now. A ticket reserved ahead waits
+            # for this warp although other warps are free, which delays the
+            # last rows of a short queue.
             self._pull_ticket(params, state, ticket, lane_idx)
-            ticket = next_ticket
+            ticket = self._take_ticket(cursor_ptr, num_tickets, lane_idx, False)
         if cutlass.const_expr(params.trace is not None):
             if lane_idx == 0:
                 params.trace[trace_slot + 1] = _globaltimer()
@@ -3039,7 +3034,7 @@ def _compile_framework_pull(
         rows_per_ticket=rows_per_ticket,
         elements_per_lane=elements_per_lane,
         n_tiles=n // PEER_TILE_N,
-        help_epilogue=n // PEER_TILE_N <= PULL_EPILOGUE_HELP_MAX_N_TILES,
+        help_scheduler=n // PEER_TILE_N <= PULL_HELP_MAX_N_TILES,
     )
     m = cute.sym_int()
     divisibility = 128 // cutlass.BFloat16.width
@@ -3565,15 +3560,26 @@ def compile_headshard_pull_gemm(
         _KERNEL_CACHE[cache_key] = cached
     compiled, num_ab_stage, num_c_stage, use_tma_store_resolved = cached
 
+    import tvm_ffi
+
+    # Bound tensors are converted once. The peer table stays a torch tensor:
+    # the launch takes its stream from torch's current stream.
+    def ffi(tensor):
+        return None if tensor is None else tvm_ffi.from_dlpack(tensor)
+
+    cursors_ffi, ready_ffi = ffi(pull_cursors), ffi(ready_counts)
+    weight_ffi, out_ffi, dy_ffi = ffi(weight_t_view), ffi(out_3d_view), ffi(dy_3d_view)
+    bias_ffi = ffi(bias)
+
     def launch(table: torch.Tensor, epoch: int) -> None:
         compiled(
             table,
-            pull_cursors,
-            ready_counts,
-            weight_t_view,
-            out_3d_view,
-            dy_3d_view,
-            bias,
+            cursors_ffi,
+            ready_ffi,
+            weight_ffi,
+            out_ffi,
+            dy_ffi,
+            bias_ffi,
             logical_m,
             peer_rows,
             epoch,

@@ -41,7 +41,7 @@ from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.utils import LayoutEnum
 from torch import Tensor
 
-IMPLEMENTATION_REVISION = "peer-write-v7-clc-acquire-before-query"
+IMPLEMENTATION_REVISION = "peer-write-v8-scheduler-wait-hook"
 
 # Tile configuration of the host APIs: 256x256 MMA tiles on 2-CTA clusters.
 # Output columns are routed to peers per epilogue subtile, so a head shard
@@ -921,6 +921,24 @@ class TileScheduler:
         )
         self._scheduler_pipeline.producer_tail(producer_state)
 
+    @cute.jit
+    def try_next(self, is_scheduler_warp: bool | Boolean, *, loc=None, ip=None) -> Int32:
+        """Nonzero when the scheduler warp's next wait would not block: the
+        hand-off slot is free (scheduler CTA) or the next tile has been handed
+        over (other CTAs)."""
+        ready = Int32(0)
+        if is_scheduler_warp:
+            producer_state = pipeline.PipelineState(
+                self._pipeline_state.stages,
+                self._pipeline_state.count,
+                self._pipeline_state.index,
+                self._pipeline_state.phase ^ 1,
+            )
+            ready = Int32(self._scheduler_pipeline.producer_try_acquire(producer_state))
+        else:
+            ready = Int32(self._scheduler_pipeline.consumer_try_wait(self._pipeline_state))
+        return cute.arch.shuffle_sync(ready, offset=0)
+
     def __extract_mlir_values__(self):
         values, self._values_pos = [], []
         for obj in [
@@ -1500,8 +1518,9 @@ class PersistentGemm(GemmTmaBase):
     # Mainloop extension points. A subclass that passes ``mainloop_args``
     # (instead of None) gets a mainloop warp on the otherwise idle
     # ``epi_load_warp_id``, a wait in the A/B load warp before each tile's
-    # loads and the epilogue warps' wait for each accumulator; it implements
-    # the hooks below plus ``mainloop_wait_a``, ``mainloop_wait_acc`` and
+    # loads, the epilogue warps' wait for each accumulator and the scheduler
+    # warp's wait for its next hand-off; it implements the hooks below plus
+    # ``mainloop_wait_a``, ``mainloop_wait_acc``, ``mainloop_wait_sched`` and
     # ``mainloop_warp``.
     def mainloop_to_underlying_arguments(self, args):
         return args
@@ -1849,6 +1868,8 @@ class PersistentGemm(GemmTmaBase):
             tile_scheduler = TileSchedulerFactory(is_scheduler_warp=is_scheduler_warp)
             work_tile = tile_scheduler.initial_work_tile_info()
             while work_tile.is_valid_tile:
+                if const_expr(mainloop_params is not None):
+                    self.mainloop_wait_sched(mainloop_params, tile_scheduler, is_scheduler_warp)
                 tile_scheduler.advance_to_next_work(is_scheduler_warp=is_scheduler_warp)
                 work_tile = tile_scheduler.get_current_work()
             if is_scheduler_warp:
