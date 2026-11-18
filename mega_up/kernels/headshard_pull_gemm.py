@@ -8,7 +8,15 @@
 
 The kernel computes ``out = dy @ weight.T (+ bias)`` where ``dy``, the dense
 ``[M, K]`` input, is assembled inside the same launch from the head
-shards that every peer staged in its symmetric buffer:
+shards that every peer staged in its symmetric buffer.
+
+Two implementations share the pull bookkeeping (per-epoch ticket queues and
+per-128-row ready counts). The default, :class:`HeadShardPullGemm`, runs the
+peer-write kernel's GEMM core (256x256 tiles on 2-CTA clusters) with a
+cooperative vector pull; ``implementation="legacy"`` selects the original
+1-CTA kernel described below.
+
+The legacy kernel:
 
 * ``logical_m`` is a runtime value (``dy``/``out`` are shape-dynamic in M and
   the workspaces are dynamic-length), so one compiled kernel serves every
@@ -36,8 +44,10 @@ therefore no reset kernel is needed and every call still launches exactly one
 GPU kernel.
 """
 
+import os
 from dataclasses import dataclass
-from typing import Optional, Tuple, Type, Union
+from functools import cache
+from typing import Callable, NamedTuple, Optional, Tuple, Type, Union
 
 import torch
 import cutlass
@@ -51,9 +61,25 @@ from cuda.bindings.driver import CUstream
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir.dialects import llvm, nvvm
 
-from .peer_write_gemm import _cutlass_442_converter_compatibility
+from .peer_write_gemm import (
+    PEER_CLUSTER_M,
+    PEER_CLUSTER_N,
+    PEER_TILE_M,
+    PEER_TILE_N,
+    ParamsBase,
+    PeerWriteGemm,
+    RasterOrderOption,
+    RoundingMode,
+    TileSchedulerOptions,
+    _cutlass_442_converter_compatibility,
+    get_device_capacity,
+    get_max_active_clusters,
+    make_fake_tensor,
+    mlir_namedtuple,
+)
 
-IMPLEMENTATION_REVISION = "headshard-pull-v7-deep-narrow-tickets"
+IMPLEMENTATION_REVISION = "headshard-pull-v10-peer-major-pull"
+LEGACY_IMPLEMENTATION_REVISION = "headshard-pull-v7-deep-narrow-tickets"
 
 WARP_SIZE = 32
 EPILOGUE_WARPS = (0, 1, 2, 3)
@@ -321,7 +347,628 @@ def _cp_async_bulk_s2g(
     )
 
 
-class HeadShardPullGemmKernel:
+class _PullWorkerMixin:
+    """Pull warp bodies: copy head shards from the peers into ``dy`` and
+    publish one ready count per 128-row tile."""
+
+    @cute.jit
+    def _pull_rows(
+        self,
+        pull_tiled_copy: cute.TiledCopy,
+        pull_thr_copy,
+        peer_ptr: cute.Pointer,
+        dy_ptr: cute.Pointer,
+        rank_base_row_i64: cutlass.Int64,
+        first_token: cutlass.Int32,
+        peer: cutlass.Constexpr[int],
+        k_total: cutlass.Constexpr[int],
+        shard_k: cutlass.Constexpr[int],
+        num_rows: cutlass.Constexpr[int],
+        col_offset: cutlass.Constexpr[int],
+        num_cols: cutlass.Constexpr[int],
+    ) -> None:
+        """Copy ``num_rows`` x ``num_cols`` of ``peer``'s shard into ``dy``.
+
+        Every row is loaded into registers before any row is stored, so each
+        lane keeps ``num_rows`` peer loads in flight. The caller bounds
+        ``num_rows * num_cols`` to what fits in the pull warps' registers.
+        """
+        first_token_i64 = cutlass.Int64(first_token)
+        src_offset_i64 = (rank_base_row_i64 + first_token_i64) * cutlass.Int64(
+            shard_k
+        ) + cutlass.Int64(col_offset)
+        dst_offset_i64 = first_token_i64 * cutlass.Int64(k_total) + cutlass.Int64(
+            peer * shard_k + col_offset
+        )
+        fragments = []
+        destinations = []
+        for row in cutlass.range_constexpr(num_rows):
+            src_offset = cute.assume(
+                src_offset_i64 + cutlass.Int64(row * shard_k), divby=PULL_DIVBY
+            )
+            dst_offset = cute.assume(
+                dst_offset_i64 + cutlass.Int64(row * k_total), divby=PULL_DIVBY
+            )
+            src = pull_thr_copy.partition_S(
+                cute.make_tensor(peer_ptr + src_offset, cute.make_layout(num_cols))
+            )
+            dst = pull_thr_copy.partition_D(
+                cute.make_tensor(dy_ptr + dst_offset, cute.make_layout(num_cols))
+            )
+            fragment = cute.make_rmem_tensor(dst.shape, cutlass.BFloat16)
+            cute.copy(pull_tiled_copy, src, fragment)
+            fragments.append(fragment)
+            destinations.append(dst)
+        for row in cutlass.range_constexpr(num_rows):
+            cute.copy(pull_tiled_copy, fragments[row], destinations[row])
+
+    @cute.jit
+    def _pull_rows_predicated(
+        self,
+        pull_tiled_copy: cute.TiledCopy,
+        pull_thr_copy,
+        peer_ptr: cute.Pointer,
+        dy_ptr: cute.Pointer,
+        rank_base_row_i64: cutlass.Int64,
+        first_token: cutlass.Int32,
+        logical_m: cutlass.Int32,
+        peer: cutlass.Constexpr[int],
+        k_total: cutlass.Constexpr[int],
+        shard_k: cutlass.Constexpr[int],
+        num_rows: cutlass.Constexpr[int],
+    ) -> None:
+        """Copy ``peer``'s shard of up to ``num_rows`` rows, skipping rows >= M."""
+        for row in cutlass.range_constexpr(num_rows):
+            token = first_token + row
+            if token < logical_m:
+                token_i64 = cutlass.Int64(token)
+                src_offset = cute.assume(
+                    (rank_base_row_i64 + token_i64) * cutlass.Int64(shard_k),
+                    divby=PULL_DIVBY,
+                )
+                dst_offset = cute.assume(
+                    token_i64 * cutlass.Int64(k_total)
+                    + cutlass.Int64(peer) * cutlass.Int64(shard_k),
+                    divby=PULL_DIVBY,
+                )
+                src = pull_thr_copy.partition_S(
+                    cute.make_tensor(peer_ptr + src_offset, cute.make_layout(shard_k))
+                )
+                dst = pull_thr_copy.partition_D(
+                    cute.make_tensor(dy_ptr + dst_offset, cute.make_layout(shard_k))
+                )
+                cute.copy(pull_tiled_copy, src, dst)
+
+    @cute.jit
+    def _bulk_pull_worker(
+        self,
+        lane_idx: cutlass.Int32,
+        peer_address_table: cute.Tensor,
+        cursor_base_ptr: cute.Pointer,
+        cursor_shard: cutlass.Int32,
+        ready_counts: cute.Tensor,
+        dy_mkl: cute.Tensor,
+        pull_tiled_copy: cute.TiledCopy,
+        pull_thr_copy,
+        bulk_mbar_ptr: cute.Pointer,
+        bulk_buf_ptr: cute.Pointer,
+        rank: cutlass.Constexpr[int],
+        up: cutlass.Constexpr[int],
+        pull_rows_per_ticket: cutlass.Constexpr[int],
+        logical_m: cutlass.Int32,
+        peer_rows: cutlass.Int32,
+        epoch: cutlass.Int32,
+        num_m_tiles: cutlass.Int32,
+        num_pull_tickets: cutlass.Int32,
+        tickets_per_m_tile: cutlass.Int32,
+    ) -> None:
+        """Full-row bulk pull worker with a predicated tail fallback."""
+        k_total = dy_mkl.shape[1]
+        shard_k = k_total // up
+        bulk_batches = (pull_rows_per_ticket + BULK_PULL_STAGES - 1) // BULK_PULL_STAGES
+        shard_bytes = shard_k * 2
+        row_bytes = k_total * 2
+        rank_base_row_i64 = cutlass.Int64(rank) * cutlass.Int64(peer_rows)
+        peer_addresses = cute.make_rmem_tensor(cute.make_layout(up), cutlass.Int64)
+        for peer in cutlass.range_constexpr(up):
+            peer_addresses[peer] = peer_address_table[peer]
+
+        # Preserve the tuned primary-shard loop exactly. CLC recovery is a
+        # separate cold path after this queue is drained.
+        cursor_ptr = cursor_base_ptr + cursor_shard
+        chunk_id = cutlass.Int32(num_pull_tickets)
+        if lane_idx == 0:
+            chunk_id = cute.arch.atomic_add(
+                ptr=cursor_ptr.llvm_ptr,
+                val=cutlass.Int32(1),
+                sem="relaxed",
+                scope="gpu",
+            )
+        chunk_id = cute.arch.shuffle_sync(chunk_id, offset=0)
+        chunk_id = chunk_id * cutlass.Int32(PULL_CURSOR_SHARDS) + cursor_shard
+        pending_ready_m_tile = cutlass.Int32(-1)
+        pending_ready_count = cutlass.Int32(0)
+        bulk_phases = cute.make_rmem_tensor(
+            cute.make_layout(BULK_PULL_STAGES), cutlass.Int32
+        )
+        bulk_phases.fill(cutlass.Int32(0))
+
+        while chunk_id < num_pull_tickets:
+            chunk_first_token = chunk_id * pull_rows_per_ticket
+            chunk_has_full_tokens = (
+                chunk_first_token + cutlass.Int32(pull_rows_per_ticket) <= logical_m
+            )
+
+            if chunk_has_full_tokens:
+                # Prime three complete-row stages. Every peer contributes one
+                # contiguous shard to the same stage barrier and SMEM row.
+                for stage in cutlass.range_constexpr(BULK_PULL_STAGES):
+                    stage_mbar = bulk_mbar_ptr + stage
+                    stage_buf = bulk_buf_ptr + stage * self.bulk_row_elements
+                    with cute.arch.elect_one():
+                        cute.arch.mbarrier_arrive_and_expect_tx(stage_mbar, row_bytes)
+                    token = chunk_first_token + stage
+                    src_offset_i64 = (
+                        rank_base_row_i64 + cutlass.Int64(token)
+                    ) * cutlass.Int64(shard_k)
+                    src_offset = cute.assume(src_offset_i64, divby=PULL_DIVBY)
+                    for peer in cutlass.range_constexpr(up):
+                        peer_address = peer_addresses[peer]
+                        peer_ptr = cute.make_ptr(
+                            cutlass.BFloat16,
+                            peer_address,
+                            cute.AddressSpace.gmem,
+                            assumed_align=32,
+                        )
+                        with cute.arch.elect_one():
+                            _cp_async_bulk_g2s(
+                                stage_buf + peer * shard_k,
+                                peer_ptr + src_offset,
+                                stage_mbar,
+                                shard_bytes,
+                            )
+
+                for batch in cutlass.range_constexpr(bulk_batches):
+                    # One contiguous S2G transaction materializes each row.
+                    remaining_rows = pull_rows_per_ticket - batch * BULK_PULL_STAGES
+                    active_stages = min(BULK_PULL_STAGES, remaining_rows)
+                    for stage in cutlass.range_constexpr(active_stages):
+                        token = chunk_first_token + batch * BULK_PULL_STAGES + stage
+                        stage_mbar = bulk_mbar_ptr + stage
+                        stage_buf = bulk_buf_ptr + stage * self.bulk_row_elements
+                        stage_phase = bulk_phases[stage]
+                        cute.arch.mbarrier_wait(stage_mbar, stage_phase)
+                        bulk_phases[stage] = stage_phase ^ cutlass.Int32(1)
+                        dst_offset_i64 = cutlass.Int64(token) * cutlass.Int64(k_total)
+                        dst_offset = cute.assume(dst_offset_i64, divby=PULL_DIVBY)
+                        with cute.arch.elect_one():
+                            _cp_async_bulk_s2g(
+                                dy_mkl.iterator + dst_offset,
+                                stage_buf,
+                                row_bytes,
+                            )
+                            cute.arch.cp_async_bulk_commit_group()
+
+                    if cutlass.const_expr(batch + 1 < bulk_batches):
+                        next_remaining_rows = (
+                            pull_rows_per_ticket - (batch + 1) * BULK_PULL_STAGES
+                        )
+                        next_active_stages = min(BULK_PULL_STAGES, next_remaining_rows)
+                        with cute.arch.elect_one():
+                            cute.arch.cp_async_bulk_wait_group(0, read=True)
+                        for stage in cutlass.range_constexpr(next_active_stages):
+                            token = (
+                                chunk_first_token
+                                + (batch + 1) * BULK_PULL_STAGES
+                                + stage
+                            )
+                            src_offset_i64 = (
+                                rank_base_row_i64 + cutlass.Int64(token)
+                            ) * cutlass.Int64(shard_k)
+                            src_offset = cute.assume(src_offset_i64, divby=PULL_DIVBY)
+                            stage_mbar = bulk_mbar_ptr + stage
+                            stage_buf = bulk_buf_ptr + stage * self.bulk_row_elements
+                            with cute.arch.elect_one():
+                                cute.arch.mbarrier_arrive_and_expect_tx(
+                                    stage_mbar, row_bytes
+                                )
+                            for peer in cutlass.range_constexpr(up):
+                                peer_address = peer_addresses[peer]
+                                peer_ptr = cute.make_ptr(
+                                    cutlass.BFloat16,
+                                    peer_address,
+                                    cute.AddressSpace.gmem,
+                                    assumed_align=32,
+                                )
+                                with cute.arch.elect_one():
+                                    _cp_async_bulk_g2s(
+                                        stage_buf + peer * shard_k,
+                                        peer_ptr + src_offset,
+                                        stage_mbar,
+                                        shard_bytes,
+                                    )
+                    else:
+                        with cute.arch.elect_one():
+                            cute.arch.cp_async_bulk_wait_group(0)
+            else:
+                # Dynamic-M tail (at most one ticket): predicated row copies.
+                for peer in cutlass.range_constexpr(up):
+                    peer_ptr = cute.make_ptr(
+                        cutlass.BFloat16,
+                        peer_addresses[peer],
+                        cute.AddressSpace.gmem,
+                        assumed_align=32,
+                    )
+                    self._pull_rows_predicated(
+                        pull_tiled_copy,
+                        pull_thr_copy,
+                        peer_ptr,
+                        dy_mkl.iterator,
+                        rank_base_row_i64,
+                        chunk_first_token,
+                        logical_m,
+                        peer,
+                        k_total,
+                        shard_k,
+                        pull_rows_per_ticket,
+                    )
+
+            # Publish one aggregated ready release per worker and M tile.
+            pull_m_tile = chunk_id // tickets_per_m_tile
+            if pending_ready_count == cutlass.Int32(0):
+                pending_ready_m_tile = pull_m_tile
+            pending_ready_count = pending_ready_count + cutlass.Int32(1)
+
+            next_chunk_id = cutlass.Int32(num_pull_tickets)
+            if lane_idx == 0:
+                next_chunk_id = cute.arch.atomic_add(
+                    ptr=cursor_ptr.llvm_ptr,
+                    val=cutlass.Int32(1),
+                    sem="relaxed",
+                    scope="gpu",
+                )
+            next_chunk_id = cute.arch.shuffle_sync(next_chunk_id, offset=0)
+            next_chunk_id = (
+                next_chunk_id * cutlass.Int32(PULL_CURSOR_SHARDS) + cursor_shard
+            )
+
+            should_publish_ready = next_chunk_id >= num_pull_tickets
+            if next_chunk_id < num_pull_tickets:
+                next_m_tile = next_chunk_id // tickets_per_m_tile
+                if next_m_tile != pending_ready_m_tile:
+                    should_publish_ready = cutlass.Boolean(1)
+
+            if should_publish_ready:
+                cute.arch.fence_proxy("async.global")
+                cute.arch.fence_acq_rel_gpu()
+                cute.arch.sync_warp()
+                if lane_idx == 0:
+                    ready_linear_idx = epoch * num_m_tiles + pending_ready_m_tile
+                    ready_ptr = ready_counts.iterator + ready_linear_idx
+                    cute.arch.atomic_add(
+                        ptr=ready_ptr.llvm_ptr,
+                        val=pending_ready_count,
+                        sem="release",
+                        scope="gpu",
+                    )
+                cute.arch.sync_warp()
+                pending_ready_count = cutlass.Int32(0)
+
+            chunk_id = next_chunk_id
+
+        if cutlass.const_expr(self.enable_clc):
+            owner_bitmap = cute.make_tensor(
+                cursor_base_ptr + PULL_CURSOR_OWNER_BITMAP_OFFSET,
+                cute.make_layout(PULL_CURSOR_BITMAP_WORDS),
+            )
+            owners_complete = cutlass.Boolean(1)
+            for bitmap_word in cutlass.range_constexpr(PULL_CURSOR_BITMAP_WORDS):
+                owner_word = cutlass.Int32(0)
+                if lane_idx == 0:
+                    owner_word = owner_bitmap[bitmap_word]
+                owner_word = cute.arch.shuffle_sync(owner_word, offset=0)
+                remaining_bits = PULL_CURSOR_SHARDS - bitmap_word * 32
+                expected_word = (
+                    -1 if remaining_bits >= 32 else (1 << remaining_bits) - 1
+                )
+                if owner_word != cutlass.Int32(expected_word):
+                    owners_complete = cutlass.Boolean(0)
+
+            if not owners_complete:
+                rescue_owner = cutlass.Int32(1)
+                if lane_idx == 0:
+                    rescue_owner = cute.arch.atomic_cas(
+                        (cursor_base_ptr + PULL_CURSOR_RESCUE_OWNER_OFFSET).llvm_ptr,
+                        cmp=cutlass.Int32(0),
+                        val=cutlass.Int32(1),
+                        sem="relaxed",
+                        scope="gpu",
+                    )
+                rescue_owner = cute.arch.shuffle_sync(rescue_owner, offset=0)
+                if rescue_owner == cutlass.Int32(0):
+                    self._rescue_pull_shards(
+                        lane_idx,
+                        peer_address_table,
+                        cursor_base_ptr,
+                        cursor_shard,
+                        ready_counts,
+                        dy_mkl,
+                        pull_tiled_copy,
+                        pull_thr_copy,
+                        rank,
+                        up,
+                        pull_rows_per_ticket,
+                        logical_m,
+                        peer_rows,
+                        epoch,
+                        num_m_tiles,
+                        num_pull_tickets,
+                        tickets_per_m_tile,
+                    )
+
+    @cute.jit
+    def _rescue_pull_shards(
+        self,
+        lane_idx: cutlass.Int32,
+        peer_address_table: cute.Tensor,
+        cursor_base_ptr: cute.Pointer,
+        primary_cursor_shard: cutlass.Int32,
+        ready_counts: cute.Tensor,
+        dy_mkl: cute.Tensor,
+        pull_tiled_copy: cute.TiledCopy,
+        pull_thr_copy,
+        rank: cutlass.Constexpr[int],
+        up: cutlass.Constexpr[int],
+        pull_rows_per_ticket: cutlass.Constexpr[int],
+        logical_m: cutlass.Int32,
+        peer_rows: cutlass.Int32,
+        epoch: cutlass.Int32,
+        num_m_tiles: cutlass.Int32,
+        num_pull_tickets: cutlass.Int32,
+        tickets_per_m_tile: cutlass.Int32,
+    ) -> None:
+        """Drain cursor shards whose original CLC workers never launched.
+
+        The elected worker uses the simple vector-copy path so the tuned bulk
+        loop remains unchanged. This path is cold when every cursor has an
+        owner and correctness-critical when CLC cancels one before launch.
+        """
+        k_total = dy_mkl.shape[1]
+        shard_k = k_total // up
+        rank_base_row_i64 = cutlass.Int64(rank) * cutlass.Int64(peer_rows)
+        cursor_shard = (primary_cursor_shard + cutlass.Int32(1)) % cutlass.Int32(
+            PULL_CURSOR_SHARDS
+        )
+        cursor_shards_remaining = cutlass.Int32(PULL_CURSOR_SHARDS - 1)
+
+        while cursor_shards_remaining > cutlass.Int32(0):
+            cursor_ptr = cursor_base_ptr + cursor_shard
+            chunk_id = cutlass.Int32(num_pull_tickets)
+            if lane_idx == 0:
+                chunk_id = cute.arch.atomic_add(
+                    ptr=cursor_ptr.llvm_ptr,
+                    val=cutlass.Int32(1),
+                    sem="relaxed",
+                    scope="gpu",
+                )
+            chunk_id = cute.arch.shuffle_sync(chunk_id, offset=0)
+            chunk_id = chunk_id * cutlass.Int32(PULL_CURSOR_SHARDS) + cursor_shard
+            pending_ready_m_tile = cutlass.Int32(-1)
+            pending_ready_count = cutlass.Int32(0)
+
+            while chunk_id < num_pull_tickets:
+                chunk_first_token = chunk_id * pull_rows_per_ticket
+                for peer in cutlass.range_constexpr(up):
+                    peer_ptr = cute.make_ptr(
+                        cutlass.BFloat16,
+                        peer_address_table[peer],
+                        cute.AddressSpace.gmem,
+                        assumed_align=32,
+                    )
+                    self._pull_rows_predicated(
+                        pull_tiled_copy,
+                        pull_thr_copy,
+                        peer_ptr,
+                        dy_mkl.iterator,
+                        rank_base_row_i64,
+                        chunk_first_token,
+                        logical_m,
+                        peer,
+                        k_total,
+                        shard_k,
+                        pull_rows_per_ticket,
+                    )
+
+                pull_m_tile = chunk_id // tickets_per_m_tile
+                if pending_ready_count == cutlass.Int32(0):
+                    pending_ready_m_tile = pull_m_tile
+                pending_ready_count += cutlass.Int32(1)
+
+                next_chunk_id = cutlass.Int32(num_pull_tickets)
+                if lane_idx == 0:
+                    next_chunk_id = cute.arch.atomic_add(
+                        ptr=cursor_ptr.llvm_ptr,
+                        val=cutlass.Int32(1),
+                        sem="relaxed",
+                        scope="gpu",
+                    )
+                next_chunk_id = cute.arch.shuffle_sync(next_chunk_id, offset=0)
+                next_chunk_id = (
+                    next_chunk_id * cutlass.Int32(PULL_CURSOR_SHARDS) + cursor_shard
+                )
+
+                should_publish_ready = next_chunk_id >= num_pull_tickets
+                if next_chunk_id < num_pull_tickets:
+                    next_m_tile = next_chunk_id // tickets_per_m_tile
+                    if next_m_tile != pending_ready_m_tile:
+                        should_publish_ready = cutlass.Boolean(1)
+
+                if should_publish_ready:
+                    cute.arch.fence_proxy("async.global")
+                    cute.arch.fence_acq_rel_gpu()
+                    cute.arch.sync_warp()
+                    if lane_idx == 0:
+                        ready_linear_idx = epoch * num_m_tiles + pending_ready_m_tile
+                        ready_ptr = ready_counts.iterator + ready_linear_idx
+                        cute.arch.atomic_add(
+                            ptr=ready_ptr.llvm_ptr,
+                            val=pending_ready_count,
+                            sem="release",
+                            scope="gpu",
+                        )
+                    cute.arch.sync_warp()
+                    pending_ready_count = cutlass.Int32(0)
+
+                chunk_id = next_chunk_id
+
+            cursor_shard = (cursor_shard + cutlass.Int32(1)) % cutlass.Int32(
+                PULL_CURSOR_SHARDS
+            )
+            cursor_shards_remaining -= cutlass.Int32(1)
+
+    @cute.jit
+    def _vector_pull_worker(
+        self,
+        lane_idx: cutlass.Int32,
+        peer_address_table: cute.Tensor,
+        cursor_ptr: cute.Pointer,
+        ready_counts: cute.Tensor,
+        dy_mkl: cute.Tensor,
+        pull_tiled_copy: cute.TiledCopy,
+        pull_thr_copy,
+        rank: cutlass.Constexpr[int],
+        up: cutlass.Constexpr[int],
+        pull_rows_per_ticket: cutlass.Constexpr[int],
+        logical_m: cutlass.Int32,
+        peer_rows: cutlass.Int32,
+        epoch: cutlass.Int32,
+        num_m_tiles: cutlass.Int32,
+        num_pull_tickets: cutlass.Int32,
+        tickets_per_m_tile: cutlass.Int32,
+    ) -> None:
+        """Per-lane vector pull of tickets from one queue shared by all workers."""
+        k_total = dy_mkl.shape[1]
+        shard_k = k_total // up
+        # Rows (and columns) loaded into registers before they are stored;
+        # see _vector_pull_rows_per_ticket/_pull_column_chunks.
+        pull_rows_in_flight = self.pull_rows_in_flight
+        pull_chunk_k = shard_k // self.pull_col_chunks
+        rank_base_row_i64 = cutlass.Int64(rank) * cutlass.Int64(peer_rows)
+        chunk_id = cutlass.Int32(num_pull_tickets)
+        if lane_idx == 0:
+            chunk_id = cute.arch.atomic_add(
+                ptr=cursor_ptr.llvm_ptr,
+                val=cutlass.Int32(1),
+                sem="relaxed",
+                scope="gpu",
+            )
+        chunk_id = cute.arch.shuffle_sync(chunk_id, offset=0)
+        pending_ready_m_tile = cutlass.Int32(-1)
+        pending_ready_count = cutlass.Int32(0)
+
+        while chunk_id < num_pull_tickets:
+            chunk_first_token = chunk_id * pull_rows_per_ticket
+            chunk_has_full_tokens = (
+                chunk_first_token + cutlass.Int32(pull_rows_per_ticket) <= logical_m
+            )
+            for peer in cutlass.range_constexpr(up):
+                peer_ptr = cute.make_ptr(
+                    cutlass.BFloat16,
+                    peer_address_table[peer],
+                    cute.AddressSpace.gmem,
+                    assumed_align=32,
+                )
+                if cutlass.const_expr(pull_rows_per_ticket % 4 == 0):
+                    if chunk_has_full_tokens:
+                        for group_idx in cutlass.range_constexpr(
+                            pull_rows_per_ticket // pull_rows_in_flight
+                        ):
+                            for col_chunk in cutlass.range_constexpr(self.pull_col_chunks):
+                                self._pull_rows(
+                                    pull_tiled_copy,
+                                    pull_thr_copy,
+                                    peer_ptr,
+                                    dy_mkl.iterator,
+                                    rank_base_row_i64,
+                                    chunk_first_token + group_idx * pull_rows_in_flight,
+                                    peer,
+                                    k_total,
+                                    shard_k,
+                                    pull_rows_in_flight,
+                                    col_chunk * pull_chunk_k,
+                                    pull_chunk_k,
+                                )
+                    else:
+                        self._pull_rows_predicated(
+                            pull_tiled_copy,
+                            pull_thr_copy,
+                            peer_ptr,
+                            dy_mkl.iterator,
+                            rank_base_row_i64,
+                            chunk_first_token,
+                            logical_m,
+                            peer,
+                            k_total,
+                            shard_k,
+                            pull_rows_per_ticket,
+                        )
+                else:
+                    self._pull_rows_predicated(
+                        pull_tiled_copy,
+                        pull_thr_copy,
+                        peer_ptr,
+                        dy_mkl.iterator,
+                        rank_base_row_i64,
+                        chunk_first_token,
+                        logical_m,
+                        peer,
+                        k_total,
+                        shard_k,
+                        pull_rows_per_ticket,
+                    )
+
+            # Publish one aggregated fence + release atomic per worker and M tile.
+            pull_m_tile = chunk_id // tickets_per_m_tile
+            if pending_ready_count == cutlass.Int32(0):
+                pending_ready_m_tile = pull_m_tile
+            pending_ready_count = pending_ready_count + cutlass.Int32(1)
+
+            next_chunk_id = cutlass.Int32(num_pull_tickets)
+            if lane_idx == 0:
+                next_chunk_id = cute.arch.atomic_add(
+                    ptr=cursor_ptr.llvm_ptr,
+                    val=cutlass.Int32(1),
+                    sem="relaxed",
+                    scope="gpu",
+                )
+            next_chunk_id = cute.arch.shuffle_sync(next_chunk_id, offset=0)
+
+            should_publish_ready = next_chunk_id >= num_pull_tickets
+            if next_chunk_id < num_pull_tickets:
+                next_m_tile = next_chunk_id // tickets_per_m_tile
+                if next_m_tile != pending_ready_m_tile:
+                    should_publish_ready = cutlass.Boolean(1)
+
+            if should_publish_ready:
+                cute.arch.fence_proxy("async.global")
+                cute.arch.fence_acq_rel_gpu()
+                cute.arch.sync_warp()
+                if lane_idx == 0:
+                    ready_linear_idx = epoch * num_m_tiles + pending_ready_m_tile
+                    ready_ptr = ready_counts.iterator + ready_linear_idx
+                    cute.arch.atomic_add(
+                        ptr=ready_ptr.llvm_ptr,
+                        val=pending_ready_count,
+                        sem="release",
+                        scope="gpu",
+                    )
+                cute.arch.sync_warp()
+                pending_ready_count = cutlass.Int32(0)
+
+            chunk_id = next_chunk_id
+
+
+class HeadShardPullGemmKernel(_PullWorkerMixin):
     """Warp-specialized BF16 GEMM with head-shard materialization.
 
     Steady-state warp roles (8 warps / CTA):
@@ -1536,481 +2183,6 @@ class HeadShardPullGemmKernel:
             tmem.free(tmem_ptr)
 
     @cute.jit
-    def _pull_rows(
-        self,
-        pull_tiled_copy: cute.TiledCopy,
-        pull_thr_copy,
-        peer_ptr: cute.Pointer,
-        dy_ptr: cute.Pointer,
-        rank_base_row_i64: cutlass.Int64,
-        first_token: cutlass.Int32,
-        peer: cutlass.Constexpr[int],
-        k_total: cutlass.Constexpr[int],
-        shard_k: cutlass.Constexpr[int],
-        num_rows: cutlass.Constexpr[int],
-        col_offset: cutlass.Constexpr[int],
-        num_cols: cutlass.Constexpr[int],
-    ) -> None:
-        """Copy ``num_rows`` x ``num_cols`` of ``peer``'s shard into ``dy``.
-
-        Every row is loaded into registers before any row is stored, so each
-        lane keeps ``num_rows`` peer loads in flight. The caller bounds
-        ``num_rows * num_cols`` to what fits in the pull warps' registers.
-        """
-        first_token_i64 = cutlass.Int64(first_token)
-        src_offset_i64 = (rank_base_row_i64 + first_token_i64) * cutlass.Int64(
-            shard_k
-        ) + cutlass.Int64(col_offset)
-        dst_offset_i64 = first_token_i64 * cutlass.Int64(k_total) + cutlass.Int64(
-            peer * shard_k + col_offset
-        )
-        fragments = []
-        destinations = []
-        for row in cutlass.range_constexpr(num_rows):
-            src_offset = cute.assume(
-                src_offset_i64 + cutlass.Int64(row * shard_k), divby=PULL_DIVBY
-            )
-            dst_offset = cute.assume(
-                dst_offset_i64 + cutlass.Int64(row * k_total), divby=PULL_DIVBY
-            )
-            src = pull_thr_copy.partition_S(
-                cute.make_tensor(peer_ptr + src_offset, cute.make_layout(num_cols))
-            )
-            dst = pull_thr_copy.partition_D(
-                cute.make_tensor(dy_ptr + dst_offset, cute.make_layout(num_cols))
-            )
-            fragment = cute.make_rmem_tensor(dst.shape, cutlass.BFloat16)
-            cute.copy(pull_tiled_copy, src, fragment)
-            fragments.append(fragment)
-            destinations.append(dst)
-        for row in cutlass.range_constexpr(num_rows):
-            cute.copy(pull_tiled_copy, fragments[row], destinations[row])
-
-    @cute.jit
-    def _pull_rows_predicated(
-        self,
-        pull_tiled_copy: cute.TiledCopy,
-        pull_thr_copy,
-        peer_ptr: cute.Pointer,
-        dy_ptr: cute.Pointer,
-        rank_base_row_i64: cutlass.Int64,
-        first_token: cutlass.Int32,
-        logical_m: cutlass.Int32,
-        peer: cutlass.Constexpr[int],
-        k_total: cutlass.Constexpr[int],
-        shard_k: cutlass.Constexpr[int],
-        num_rows: cutlass.Constexpr[int],
-    ) -> None:
-        """Copy ``peer``'s shard of up to ``num_rows`` rows, skipping rows >= M."""
-        for row in cutlass.range_constexpr(num_rows):
-            token = first_token + row
-            if token < logical_m:
-                token_i64 = cutlass.Int64(token)
-                src_offset = cute.assume(
-                    (rank_base_row_i64 + token_i64) * cutlass.Int64(shard_k),
-                    divby=PULL_DIVBY,
-                )
-                dst_offset = cute.assume(
-                    token_i64 * cutlass.Int64(k_total)
-                    + cutlass.Int64(peer) * cutlass.Int64(shard_k),
-                    divby=PULL_DIVBY,
-                )
-                src = pull_thr_copy.partition_S(
-                    cute.make_tensor(peer_ptr + src_offset, cute.make_layout(shard_k))
-                )
-                dst = pull_thr_copy.partition_D(
-                    cute.make_tensor(dy_ptr + dst_offset, cute.make_layout(shard_k))
-                )
-                cute.copy(pull_tiled_copy, src, dst)
-
-    @cute.jit
-    def _bulk_pull_worker(
-        self,
-        lane_idx: cutlass.Int32,
-        peer_address_table: cute.Tensor,
-        cursor_base_ptr: cute.Pointer,
-        cursor_shard: cutlass.Int32,
-        ready_counts: cute.Tensor,
-        dy_mkl: cute.Tensor,
-        pull_tiled_copy: cute.TiledCopy,
-        pull_thr_copy,
-        bulk_mbar_ptr: cute.Pointer,
-        bulk_buf_ptr: cute.Pointer,
-        rank: cutlass.Constexpr[int],
-        up: cutlass.Constexpr[int],
-        pull_rows_per_ticket: cutlass.Constexpr[int],
-        logical_m: cutlass.Int32,
-        peer_rows: cutlass.Int32,
-        epoch: cutlass.Int32,
-        num_m_tiles: cutlass.Int32,
-        num_pull_tickets: cutlass.Int32,
-        tickets_per_m_tile: cutlass.Int32,
-    ) -> None:
-        """Full-row bulk pull worker with a predicated tail fallback."""
-        k_total = dy_mkl.shape[1]
-        shard_k = k_total // up
-        bulk_batches = (pull_rows_per_ticket + BULK_PULL_STAGES - 1) // BULK_PULL_STAGES
-        shard_bytes = shard_k * 2
-        row_bytes = k_total * 2
-        rank_base_row_i64 = cutlass.Int64(rank) * cutlass.Int64(peer_rows)
-        peer_addresses = cute.make_rmem_tensor(cute.make_layout(up), cutlass.Int64)
-        for peer in cutlass.range_constexpr(up):
-            peer_addresses[peer] = peer_address_table[peer]
-
-        # Preserve the tuned primary-shard loop exactly. CLC recovery is a
-        # separate cold path after this queue is drained.
-        cursor_ptr = cursor_base_ptr + cursor_shard
-        chunk_id = cutlass.Int32(num_pull_tickets)
-        if lane_idx == 0:
-            chunk_id = cute.arch.atomic_add(
-                ptr=cursor_ptr.llvm_ptr,
-                val=cutlass.Int32(1),
-                sem="relaxed",
-                scope="gpu",
-            )
-        chunk_id = cute.arch.shuffle_sync(chunk_id, offset=0)
-        chunk_id = chunk_id * cutlass.Int32(PULL_CURSOR_SHARDS) + cursor_shard
-        pending_ready_m_tile = cutlass.Int32(-1)
-        pending_ready_count = cutlass.Int32(0)
-        bulk_phases = cute.make_rmem_tensor(
-            cute.make_layout(BULK_PULL_STAGES), cutlass.Int32
-        )
-        bulk_phases.fill(cutlass.Int32(0))
-
-        while chunk_id < num_pull_tickets:
-            chunk_first_token = chunk_id * pull_rows_per_ticket
-            chunk_has_full_tokens = (
-                chunk_first_token + cutlass.Int32(pull_rows_per_ticket) <= logical_m
-            )
-
-            if chunk_has_full_tokens:
-                # Prime three complete-row stages. Every peer contributes one
-                # contiguous shard to the same stage barrier and SMEM row.
-                for stage in cutlass.range_constexpr(BULK_PULL_STAGES):
-                    stage_mbar = bulk_mbar_ptr + stage
-                    stage_buf = bulk_buf_ptr + stage * self.bulk_row_elements
-                    with cute.arch.elect_one():
-                        cute.arch.mbarrier_arrive_and_expect_tx(stage_mbar, row_bytes)
-                    token = chunk_first_token + stage
-                    src_offset_i64 = (
-                        rank_base_row_i64 + cutlass.Int64(token)
-                    ) * cutlass.Int64(shard_k)
-                    src_offset = cute.assume(src_offset_i64, divby=PULL_DIVBY)
-                    for peer in cutlass.range_constexpr(up):
-                        peer_address = peer_addresses[peer]
-                        peer_ptr = cute.make_ptr(
-                            cutlass.BFloat16,
-                            peer_address,
-                            cute.AddressSpace.gmem,
-                            assumed_align=32,
-                        )
-                        with cute.arch.elect_one():
-                            _cp_async_bulk_g2s(
-                                stage_buf + peer * shard_k,
-                                peer_ptr + src_offset,
-                                stage_mbar,
-                                shard_bytes,
-                            )
-
-                for batch in cutlass.range_constexpr(bulk_batches):
-                    # One contiguous S2G transaction materializes each row.
-                    remaining_rows = pull_rows_per_ticket - batch * BULK_PULL_STAGES
-                    active_stages = min(BULK_PULL_STAGES, remaining_rows)
-                    for stage in cutlass.range_constexpr(active_stages):
-                        token = chunk_first_token + batch * BULK_PULL_STAGES + stage
-                        stage_mbar = bulk_mbar_ptr + stage
-                        stage_buf = bulk_buf_ptr + stage * self.bulk_row_elements
-                        stage_phase = bulk_phases[stage]
-                        cute.arch.mbarrier_wait(stage_mbar, stage_phase)
-                        bulk_phases[stage] = stage_phase ^ cutlass.Int32(1)
-                        dst_offset_i64 = cutlass.Int64(token) * cutlass.Int64(k_total)
-                        dst_offset = cute.assume(dst_offset_i64, divby=PULL_DIVBY)
-                        with cute.arch.elect_one():
-                            _cp_async_bulk_s2g(
-                                dy_mkl.iterator + dst_offset,
-                                stage_buf,
-                                row_bytes,
-                            )
-                            cute.arch.cp_async_bulk_commit_group()
-
-                    if cutlass.const_expr(batch + 1 < bulk_batches):
-                        next_remaining_rows = (
-                            pull_rows_per_ticket - (batch + 1) * BULK_PULL_STAGES
-                        )
-                        next_active_stages = min(BULK_PULL_STAGES, next_remaining_rows)
-                        with cute.arch.elect_one():
-                            cute.arch.cp_async_bulk_wait_group(0, read=True)
-                        for stage in cutlass.range_constexpr(next_active_stages):
-                            token = (
-                                chunk_first_token
-                                + (batch + 1) * BULK_PULL_STAGES
-                                + stage
-                            )
-                            src_offset_i64 = (
-                                rank_base_row_i64 + cutlass.Int64(token)
-                            ) * cutlass.Int64(shard_k)
-                            src_offset = cute.assume(src_offset_i64, divby=PULL_DIVBY)
-                            stage_mbar = bulk_mbar_ptr + stage
-                            stage_buf = bulk_buf_ptr + stage * self.bulk_row_elements
-                            with cute.arch.elect_one():
-                                cute.arch.mbarrier_arrive_and_expect_tx(
-                                    stage_mbar, row_bytes
-                                )
-                            for peer in cutlass.range_constexpr(up):
-                                peer_address = peer_addresses[peer]
-                                peer_ptr = cute.make_ptr(
-                                    cutlass.BFloat16,
-                                    peer_address,
-                                    cute.AddressSpace.gmem,
-                                    assumed_align=32,
-                                )
-                                with cute.arch.elect_one():
-                                    _cp_async_bulk_g2s(
-                                        stage_buf + peer * shard_k,
-                                        peer_ptr + src_offset,
-                                        stage_mbar,
-                                        shard_bytes,
-                                    )
-                    else:
-                        with cute.arch.elect_one():
-                            cute.arch.cp_async_bulk_wait_group(0)
-            else:
-                # Dynamic-M tail (at most one ticket): predicated row copies.
-                for peer in cutlass.range_constexpr(up):
-                    peer_ptr = cute.make_ptr(
-                        cutlass.BFloat16,
-                        peer_addresses[peer],
-                        cute.AddressSpace.gmem,
-                        assumed_align=32,
-                    )
-                    self._pull_rows_predicated(
-                        pull_tiled_copy,
-                        pull_thr_copy,
-                        peer_ptr,
-                        dy_mkl.iterator,
-                        rank_base_row_i64,
-                        chunk_first_token,
-                        logical_m,
-                        peer,
-                        k_total,
-                        shard_k,
-                        pull_rows_per_ticket,
-                    )
-
-            # Publish one aggregated ready release per worker and M tile.
-            pull_m_tile = chunk_id // tickets_per_m_tile
-            if pending_ready_count == cutlass.Int32(0):
-                pending_ready_m_tile = pull_m_tile
-            pending_ready_count = pending_ready_count + cutlass.Int32(1)
-
-            next_chunk_id = cutlass.Int32(num_pull_tickets)
-            if lane_idx == 0:
-                next_chunk_id = cute.arch.atomic_add(
-                    ptr=cursor_ptr.llvm_ptr,
-                    val=cutlass.Int32(1),
-                    sem="relaxed",
-                    scope="gpu",
-                )
-            next_chunk_id = cute.arch.shuffle_sync(next_chunk_id, offset=0)
-            next_chunk_id = (
-                next_chunk_id * cutlass.Int32(PULL_CURSOR_SHARDS) + cursor_shard
-            )
-
-            should_publish_ready = next_chunk_id >= num_pull_tickets
-            if next_chunk_id < num_pull_tickets:
-                next_m_tile = next_chunk_id // tickets_per_m_tile
-                if next_m_tile != pending_ready_m_tile:
-                    should_publish_ready = cutlass.Boolean(1)
-
-            if should_publish_ready:
-                cute.arch.fence_proxy("async.global")
-                cute.arch.fence_acq_rel_gpu()
-                cute.arch.sync_warp()
-                if lane_idx == 0:
-                    ready_linear_idx = epoch * num_m_tiles + pending_ready_m_tile
-                    ready_ptr = ready_counts.iterator + ready_linear_idx
-                    cute.arch.atomic_add(
-                        ptr=ready_ptr.llvm_ptr,
-                        val=pending_ready_count,
-                        sem="release",
-                        scope="gpu",
-                    )
-                cute.arch.sync_warp()
-                pending_ready_count = cutlass.Int32(0)
-
-            chunk_id = next_chunk_id
-
-        if cutlass.const_expr(self.enable_clc):
-            owner_bitmap = cute.make_tensor(
-                cursor_base_ptr + PULL_CURSOR_OWNER_BITMAP_OFFSET,
-                cute.make_layout(PULL_CURSOR_BITMAP_WORDS),
-            )
-            owners_complete = cutlass.Boolean(1)
-            for bitmap_word in cutlass.range_constexpr(PULL_CURSOR_BITMAP_WORDS):
-                owner_word = cutlass.Int32(0)
-                if lane_idx == 0:
-                    owner_word = owner_bitmap[bitmap_word]
-                owner_word = cute.arch.shuffle_sync(owner_word, offset=0)
-                remaining_bits = PULL_CURSOR_SHARDS - bitmap_word * 32
-                expected_word = (
-                    -1 if remaining_bits >= 32 else (1 << remaining_bits) - 1
-                )
-                if owner_word != cutlass.Int32(expected_word):
-                    owners_complete = cutlass.Boolean(0)
-
-            if not owners_complete:
-                rescue_owner = cutlass.Int32(1)
-                if lane_idx == 0:
-                    rescue_owner = cute.arch.atomic_cas(
-                        (cursor_base_ptr + PULL_CURSOR_RESCUE_OWNER_OFFSET).llvm_ptr,
-                        cmp=cutlass.Int32(0),
-                        val=cutlass.Int32(1),
-                        sem="relaxed",
-                        scope="gpu",
-                    )
-                rescue_owner = cute.arch.shuffle_sync(rescue_owner, offset=0)
-                if rescue_owner == cutlass.Int32(0):
-                    self._rescue_pull_shards(
-                        lane_idx,
-                        peer_address_table,
-                        cursor_base_ptr,
-                        cursor_shard,
-                        ready_counts,
-                        dy_mkl,
-                        pull_tiled_copy,
-                        pull_thr_copy,
-                        rank,
-                        up,
-                        pull_rows_per_ticket,
-                        logical_m,
-                        peer_rows,
-                        epoch,
-                        num_m_tiles,
-                        num_pull_tickets,
-                        tickets_per_m_tile,
-                    )
-
-    @cute.jit
-    def _rescue_pull_shards(
-        self,
-        lane_idx: cutlass.Int32,
-        peer_address_table: cute.Tensor,
-        cursor_base_ptr: cute.Pointer,
-        primary_cursor_shard: cutlass.Int32,
-        ready_counts: cute.Tensor,
-        dy_mkl: cute.Tensor,
-        pull_tiled_copy: cute.TiledCopy,
-        pull_thr_copy,
-        rank: cutlass.Constexpr[int],
-        up: cutlass.Constexpr[int],
-        pull_rows_per_ticket: cutlass.Constexpr[int],
-        logical_m: cutlass.Int32,
-        peer_rows: cutlass.Int32,
-        epoch: cutlass.Int32,
-        num_m_tiles: cutlass.Int32,
-        num_pull_tickets: cutlass.Int32,
-        tickets_per_m_tile: cutlass.Int32,
-    ) -> None:
-        """Drain cursor shards whose original CLC workers never launched.
-
-        The elected worker uses the simple vector-copy path so the tuned bulk
-        loop remains unchanged. This path is cold when every cursor has an
-        owner and correctness-critical when CLC cancels one before launch.
-        """
-        k_total = dy_mkl.shape[1]
-        shard_k = k_total // up
-        rank_base_row_i64 = cutlass.Int64(rank) * cutlass.Int64(peer_rows)
-        cursor_shard = (primary_cursor_shard + cutlass.Int32(1)) % cutlass.Int32(
-            PULL_CURSOR_SHARDS
-        )
-        cursor_shards_remaining = cutlass.Int32(PULL_CURSOR_SHARDS - 1)
-
-        while cursor_shards_remaining > cutlass.Int32(0):
-            cursor_ptr = cursor_base_ptr + cursor_shard
-            chunk_id = cutlass.Int32(num_pull_tickets)
-            if lane_idx == 0:
-                chunk_id = cute.arch.atomic_add(
-                    ptr=cursor_ptr.llvm_ptr,
-                    val=cutlass.Int32(1),
-                    sem="relaxed",
-                    scope="gpu",
-                )
-            chunk_id = cute.arch.shuffle_sync(chunk_id, offset=0)
-            chunk_id = chunk_id * cutlass.Int32(PULL_CURSOR_SHARDS) + cursor_shard
-            pending_ready_m_tile = cutlass.Int32(-1)
-            pending_ready_count = cutlass.Int32(0)
-
-            while chunk_id < num_pull_tickets:
-                chunk_first_token = chunk_id * pull_rows_per_ticket
-                for peer in cutlass.range_constexpr(up):
-                    peer_ptr = cute.make_ptr(
-                        cutlass.BFloat16,
-                        peer_address_table[peer],
-                        cute.AddressSpace.gmem,
-                        assumed_align=32,
-                    )
-                    self._pull_rows_predicated(
-                        pull_tiled_copy,
-                        pull_thr_copy,
-                        peer_ptr,
-                        dy_mkl.iterator,
-                        rank_base_row_i64,
-                        chunk_first_token,
-                        logical_m,
-                        peer,
-                        k_total,
-                        shard_k,
-                        pull_rows_per_ticket,
-                    )
-
-                pull_m_tile = chunk_id // tickets_per_m_tile
-                if pending_ready_count == cutlass.Int32(0):
-                    pending_ready_m_tile = pull_m_tile
-                pending_ready_count += cutlass.Int32(1)
-
-                next_chunk_id = cutlass.Int32(num_pull_tickets)
-                if lane_idx == 0:
-                    next_chunk_id = cute.arch.atomic_add(
-                        ptr=cursor_ptr.llvm_ptr,
-                        val=cutlass.Int32(1),
-                        sem="relaxed",
-                        scope="gpu",
-                    )
-                next_chunk_id = cute.arch.shuffle_sync(next_chunk_id, offset=0)
-                next_chunk_id = (
-                    next_chunk_id * cutlass.Int32(PULL_CURSOR_SHARDS) + cursor_shard
-                )
-
-                should_publish_ready = next_chunk_id >= num_pull_tickets
-                if next_chunk_id < num_pull_tickets:
-                    next_m_tile = next_chunk_id // tickets_per_m_tile
-                    if next_m_tile != pending_ready_m_tile:
-                        should_publish_ready = cutlass.Boolean(1)
-
-                if should_publish_ready:
-                    cute.arch.fence_proxy("async.global")
-                    cute.arch.fence_acq_rel_gpu()
-                    cute.arch.sync_warp()
-                    if lane_idx == 0:
-                        ready_linear_idx = epoch * num_m_tiles + pending_ready_m_tile
-                        ready_ptr = ready_counts.iterator + ready_linear_idx
-                        cute.arch.atomic_add(
-                            ptr=ready_ptr.llvm_ptr,
-                            val=pending_ready_count,
-                            sem="release",
-                            scope="gpu",
-                        )
-                    cute.arch.sync_warp()
-                    pending_ready_count = cutlass.Int32(0)
-
-                chunk_id = next_chunk_id
-
-            cursor_shard = (cursor_shard + cutlass.Int32(1)) % cutlass.Int32(
-                PULL_CURSOR_SHARDS
-            )
-            cursor_shards_remaining -= cutlass.Int32(1)
-
-    @cute.jit
     def _partition_bias(
         self,
         bias_n: cute.Tensor,
@@ -2352,9 +2524,415 @@ class HeadShardPullGemmKernel:
         return tiled_copy_t2r, tTR_tAcc, tTR_rAcc
 
 
+@dsl_user_op
+def _globaltimer(*, loc=None, ip=None) -> cutlass.Int64:
+    return cutlass.Int64(
+        llvm.inline_asm(
+            T.i64(),
+            [],
+            "mov.u64 $0, %globaltimer;",
+            "=l",
+            has_side_effects=True,
+            is_align_stack=False,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@mlir_namedtuple
+class PullArguments(NamedTuple):
+    """Per-launch arguments of the pull mainloop."""
+
+    dy: cute.Tensor
+    peer_address_table: cute.Tensor
+    pull_cursors: cute.Tensor
+    ready_counts: cute.Tensor
+    peer_rows: cutlass.Int32
+    epoch: cutlass.Int32
+    # Optional int64 timeline (MEGA_UP_PULL_TRACE=1): per (M, N) tile the
+    # load warp's wait start and end, then per CTA the pull warp's start and
+    # end, then per tile the time its accumulator was ready, in %globaltimer
+    # nanoseconds.
+    trace: Optional[cute.Tensor] = None
+
+
+@dataclass
+class PullParams(ParamsBase):
+    dy: object
+    peer_address_table: object
+    pull_cursors: object
+    ready_counts: object
+    peer_rows: object
+    epoch: object
+    trace: object = None
+
+
+# Cooperative pull of the framework kernel: a warp keeps at most
+# PULL_LANE_ELEMENTS_IN_FLIGHT BF16 elements per lane (192 registers; one CTA
+# per SM leaves them free) in flight, and a ticket is the power-of-two number
+# of whole rows that fits that (at least one row), so that one batch of loads
+# covers it.
+PULL_LANE_ELEMENTS_IN_FLIGHT = 384
+PULL_TICKET_BYTES = WARP_SIZE * PULL_LANE_ELEMENTS_IN_FLIGHT * 2
+# Up to this many N tiles per row of tiles, a tile's GEMM is short enough that
+# the kernel is bound by the pull at large M; the epilogue warps then pull too
+# while they wait for an accumulator. With more N tiles their pulling only
+# delays the epilogue.
+PULL_EPILOGUE_HELP_MAX_N_TILES = 10
+
+
+def _cooperative_rows_per_ticket(k: int) -> int:
+    rows = 1
+    while 2 * rows * 2 * k <= PULL_TICKET_BYTES and 2 * rows <= DEFAULT_TILE_M:
+        rows *= 2
+    return rows
+
+
+class HeadShardPullGemm(PeerWriteGemm):
+    """``out = dy @ weight.T (+ bias)`` on the persistent peer-write GEMM, with
+    ``dy`` assembled from the peers' head shards in the same launch.
+
+    Pull tickets of a few whole rows are taken in row order from one queue.
+    The GEMM warp that the peer-write kernel leaves idle pulls tickets until
+    the queue is empty; the A/B load warp pulls tickets instead of spinning
+    while its next tile's rows are missing, and for narrow outputs the
+    epilogue warps do the same while they wait for an accumulator. Each
+    ticket gathers its rows from all peers with vector loads (not TMA, which
+    the GEMM uses) and adds one to its 128-row tile's ready count. ``out`` is
+    the epilogue's only peer output and lives on this GPU, so the GEMM core
+    (256x256 tiles on 2-CTA clusters, CLC scheduling) is exactly the
+    peer-write kernel's.
+    """
+
+    def __init__(
+        self,
+        *,
+        rank: int,
+        up: int,
+        rows_per_ticket: int,
+        elements_per_lane: int,
+        n_tiles: int,
+        help_epilogue: bool,
+    ) -> None:
+        super().__init__(
+            cutlass.Float32,
+            cutlass.BFloat16,
+            (PEER_TILE_M, PEER_TILE_N),
+            (PEER_CLUSTER_M, PEER_CLUSTER_N, 1),
+            use_clc_persistence=True,
+        )
+        self.rank = rank
+        self.up = up
+        self.pull_rows_per_ticket = rows_per_ticket
+        self.pull_elements_per_lane = elements_per_lane
+        self.n_tiles = n_tiles
+        self.help_epilogue = help_epilogue
+
+    def mainloop_to_underlying_arguments(self, args):
+        return PullParams(
+            dy=args.dy,
+            peer_address_table=args.peer_address_table,
+            pull_cursors=args.pull_cursors,
+            ready_counts=args.ready_counts,
+            peer_rows=args.peer_rows,
+            epoch=args.epoch,
+            trace=args.trace,
+        )
+
+    @cute.jit
+    def _pull_state(self, params, lane_idx: cutlass.Int32):
+        """Per-warp constants: (peer pointers, tiled copy, lane copy, cursor,
+        ticket count)."""
+        tiled_copy = cute.make_tiled_copy_tv(
+            cute.make_copy_atom(
+                cute.nvgpu.CopyUniversalOp(),
+                cutlass.BFloat16,
+                num_bits_per_copy=self.pull_elements_per_lane * 16,
+            ),
+            cute.make_layout(WARP_SIZE),
+            cute.make_layout(self.pull_elements_per_lane),
+        )
+        peers = [
+            cute.make_ptr(
+                cutlass.BFloat16,
+                params.peer_address_table[peer],
+                cute.AddressSpace.gmem,
+                assumed_align=32,
+            )
+            for peer in range(self.up)
+        ]
+        rows = self.pull_rows_per_ticket
+        num_tickets = (params.dy.shape[0] + cutlass.Int32(rows - 1)) // cutlass.Int32(rows)
+        cursor_ptr = params.pull_cursors.iterator + params.epoch * cutlass.Int32(
+            PULL_CURSOR_STRIDE
+        )
+        return peers, tiled_copy, tiled_copy.get_slice(lane_idx), cursor_ptr, num_tickets
+
+    @cute.jit
+    def _take_ticket(
+        self,
+        cursor_ptr: cute.Pointer,
+        num_tickets: cutlass.Int32,
+        lane_idx: cutlass.Int32,
+        peek: cutlass.Constexpr[bool],
+    ) -> cutlass.Int32:
+        """Next ticket, or ``num_tickets`` when the queue is empty. With
+        ``peek`` an empty queue is detected without incrementing it."""
+        ticket = num_tickets
+        if lane_idx == 0:
+            if cutlass.const_expr(peek):
+                current = cute.arch.load(
+                    cursor_ptr.llvm_ptr, cutlass.Int32, sem="relaxed", scope="gpu"
+                )
+                if current < num_tickets:
+                    ticket = cute.arch.atomic_add(
+                        ptr=cursor_ptr.llvm_ptr,
+                        val=cutlass.Int32(1),
+                        sem="relaxed",
+                        scope="gpu",
+                    )
+            else:
+                ticket = cute.arch.atomic_add(
+                    ptr=cursor_ptr.llvm_ptr,
+                    val=cutlass.Int32(1),
+                    sem="relaxed",
+                    scope="gpu",
+                )
+        return cute.arch.shuffle_sync(ticket, offset=0)
+
+    @cute.jit
+    def _pull_ticket(self, params, state, ticket: cutlass.Int32, lane_idx: cutlass.Int32):
+        """Copy the rows of ``ticket`` from every peer into ``dy`` and add one
+        to their tile's ready count."""
+        peers, tiled_copy, thr_copy, _, _ = state
+        dy = params.dy
+        up = self.up
+        rows = self.pull_rows_per_ticket
+        tile_m = self.cta_tile_shape_mnk[0]
+        logical_m = dy.shape[0]
+        k_total = dy.shape[1]
+        shard_k = k_total // up
+        batch = max(1, PULL_LANE_ELEMENTS_IN_FLIGHT // (shard_k // WARP_SIZE))
+        segments = rows * up
+        rank_base_row = cutlass.Int64(self.rank) * cutlass.Int64(params.peer_rows)
+        first = ticket * cutlass.Int32(rows)
+        if first + cutlass.Int32(rows) <= logical_m:
+            # Peer-major order, rotated by rank, avoids every rank hitting the
+            # same peer at once; every shard of a batch is loaded before any is
+            # stored.
+            for start in cutlass.range_constexpr(0, segments, batch):
+                fragments = []
+                destinations = []
+                for segment in cutlass.range_constexpr(start, min(start + batch, segments)):
+                    peer_idx, row = divmod(segment, rows)
+                    peer = (self.rank + peer_idx) % up
+                    token = cutlass.Int64(first) + cutlass.Int64(row)
+                    src = thr_copy.partition_S(
+                        cute.make_tensor(
+                            peers[peer]
+                            + cute.assume(
+                                (rank_base_row + token) * cutlass.Int64(shard_k),
+                                divby=PULL_DIVBY,
+                            ),
+                            cute.make_layout(shard_k),
+                        )
+                    )
+                    dst = thr_copy.partition_D(
+                        cute.make_tensor(
+                            dy.iterator
+                            + cute.assume(
+                                token * cutlass.Int64(k_total)
+                                + cutlass.Int64(peer * shard_k),
+                                divby=PULL_DIVBY,
+                            ),
+                            cute.make_layout(shard_k),
+                        )
+                    )
+                    fragment = cute.make_rmem_tensor(dst.shape, cutlass.BFloat16)
+                    cute.copy(tiled_copy, src, fragment)
+                    fragments.append(fragment)
+                    destinations.append(dst)
+                for i in cutlass.range_constexpr(len(fragments)):
+                    cute.copy(tiled_copy, fragments[i], destinations[i])
+        else:
+            for row in cutlass.range_constexpr(rows):
+                if first + cutlass.Int32(row) < logical_m:
+                    token = cutlass.Int64(first) + cutlass.Int64(row)
+                    for peer_idx in cutlass.range_constexpr(up):
+                        peer = (self.rank + peer_idx) % up
+                        src = thr_copy.partition_S(
+                            cute.make_tensor(
+                                peers[peer]
+                                + cute.assume(
+                                    (rank_base_row + token) * cutlass.Int64(shard_k),
+                                    divby=PULL_DIVBY,
+                                ),
+                                cute.make_layout(shard_k),
+                            )
+                        )
+                        dst = thr_copy.partition_D(
+                            cute.make_tensor(
+                                dy.iterator
+                                + cute.assume(
+                                    token * cutlass.Int64(k_total)
+                                    + cutlass.Int64(peer * shard_k),
+                                    divby=PULL_DIVBY,
+                                ),
+                                cute.make_layout(shard_k),
+                            )
+                        )
+                        cute.copy(tiled_copy, src, dst)
+        # Make the generic-proxy dy stores visible to the TMA loads that
+        # acquire the ready count.
+        cute.arch.fence_proxy("async.global")
+        cute.arch.fence_acq_rel_gpu()
+        cute.arch.sync_warp()
+        if lane_idx == 0:
+            num_m_tiles = (logical_m + cutlass.Int32(tile_m - 1)) // cutlass.Int32(tile_m)
+            ready_ptr = params.ready_counts.iterator + (
+                params.epoch * num_m_tiles + first // cutlass.Int32(tile_m)
+            )
+            cute.arch.atomic_add(
+                ptr=ready_ptr.llvm_ptr,
+                val=cutlass.Int32(1),
+                sem="release",
+                scope="gpu",
+            )
+        cute.arch.sync_warp()
+
+    @cute.jit
+    def mainloop_wait_a(self, params, tile_coord_mnkl) -> None:
+        tile_m = self.cta_tile_shape_mnk[0]
+        rows = self.pull_rows_per_ticket
+        logical_m = params.dy.shape[0]
+        m_tile = tile_coord_mnkl[0]
+        num_m_tiles = (logical_m + cutlass.Int32(tile_m - 1)) // cutlass.Int32(tile_m)
+        lane_idx = cute.arch.lane_idx()
+        wait_start = cutlass.Int64(0)
+        if cutlass.const_expr(params.trace is not None):
+            wait_start = _globaltimer()
+        remaining = logical_m - m_tile * tile_m
+        target = cutlass.Int32(tile_m // rows)
+        if remaining < cutlass.Int32(tile_m):
+            target = (remaining + cutlass.Int32(rows - 1)) // cutlass.Int32(rows)
+        # The second CTA of a cluster tile past M has no rows to wait for.
+        if target > cutlass.Int32(0):
+            ready_ptr = params.ready_counts.iterator + (
+                params.epoch * num_m_tiles + m_tile
+            )
+            observed = cutlass.Int32(0)
+            if lane_idx == 0:
+                observed = cute.arch.load(
+                    ready_ptr.llvm_ptr, cutlass.Int32, sem="acquire", scope="gpu"
+                )
+            observed = cute.arch.shuffle_sync(observed, offset=0)
+            if observed < target:
+                state = self._pull_state(params, lane_idx)
+                _, _, _, cursor_ptr, num_tickets = state
+                while observed < target:
+                    # Pull while this tile's rows are missing.
+                    ticket = self._take_ticket(cursor_ptr, num_tickets, lane_idx, True)
+                    if ticket < num_tickets:
+                        self._pull_ticket(params, state, ticket, lane_idx)
+                    if lane_idx == 0:
+                        observed = cute.arch.load(
+                            ready_ptr.llvm_ptr, cutlass.Int32, sem="acquire", scope="gpu"
+                        )
+                    observed = cute.arch.shuffle_sync(observed, offset=0)
+            if lane_idx == 0:
+                cute.arch.fence_proxy("async.global")
+            cute.arch.sync_warp()
+        if cutlass.const_expr(params.trace is not None):
+            if lane_idx == 0 and m_tile < num_m_tiles:
+                slot = (m_tile * cutlass.Int32(self.n_tiles) + tile_coord_mnkl[1]) * 2
+                params.trace[slot] = wait_start
+                params.trace[slot + 1] = _globaltimer()
+
+    @cute.jit
+    def mainloop_wait_acc(
+        self, params, acc_pipeline, acc_consumer_state, tile_coord_mnkl
+    ) -> None:
+        lane_idx = cute.arch.lane_idx()
+        if cutlass.const_expr(self.help_epilogue):
+            # Pull tickets until this accumulator is ready.
+            full = cute.arch.shuffle_sync(
+                cutlass.Int32(acc_pipeline.consumer_try_wait(acc_consumer_state)),
+                offset=0,
+            )
+            if full == cutlass.Int32(0):
+                # The peers' staged rows are visible once the preceding
+                # launch (the barrier) has completed.
+                if cutlass.const_expr(self.use_pdl):
+                    cute.arch.griddepcontrol_wait()
+                state = self._pull_state(params, lane_idx)
+                _, _, _, cursor_ptr, num_tickets = state
+                ticket = self._take_ticket(cursor_ptr, num_tickets, lane_idx, True)
+                while ticket < num_tickets:
+                    self._pull_ticket(params, state, ticket, lane_idx)
+                    full = cute.arch.shuffle_sync(
+                        cutlass.Int32(acc_pipeline.consumer_try_wait(acc_consumer_state)),
+                        offset=0,
+                    )
+                    ticket = num_tickets
+                    if full == cutlass.Int32(0):
+                        ticket = self._take_ticket(cursor_ptr, num_tickets, lane_idx, True)
+        acc_pipeline.consumer_wait(acc_consumer_state)
+        if cutlass.const_expr(params.trace is not None):
+            tile_m = self.cta_tile_shape_mnk[0]
+            num_m_tiles = (params.dy.shape[0] + cutlass.Int32(tile_m - 1)) // cutlass.Int32(
+                tile_m
+            )
+            m_tile = tile_coord_mnkl[0]
+            warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+            if lane_idx == 0 and warp_idx == 0 and m_tile < num_m_tiles:
+                num_ctas = cute.arch.grid_dim()[0]
+                slot = (
+                    (num_m_tiles * cutlass.Int32(self.n_tiles)) * 2
+                    + num_ctas * 2
+                    + m_tile * cutlass.Int32(self.n_tiles)
+                    + tile_coord_mnkl[1]
+                )
+                params.trace[slot] = _globaltimer()
+
+    @cute.jit
+    def mainloop_warp(self, params, smem) -> None:
+        # The peers' staged rows are visible once the preceding launch (the
+        # barrier) has completed.
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+        lane_idx = cute.arch.lane_idx()
+        trace_slot = cutlass.Int32(0)
+        if cutlass.const_expr(params.trace is not None):
+            tile_m = self.cta_tile_shape_mnk[0]
+            num_m_tiles = (params.dy.shape[0] + cutlass.Int32(tile_m - 1)) // cutlass.Int32(
+                tile_m
+            )
+            bidx, _, _ = cute.arch.block_idx()
+            trace_slot = (num_m_tiles * cutlass.Int32(self.n_tiles) + bidx) * 2
+            if lane_idx == 0:
+                params.trace[trace_slot] = _globaltimer()
+        state = self._pull_state(params, lane_idx)
+        _, _, _, cursor_ptr, num_tickets = state
+        ticket = self._take_ticket(cursor_ptr, num_tickets, lane_idx, False)
+        while ticket < num_tickets:
+            # Taking the next ticket first overlaps the queue's atomic with
+            # this ticket's loads.
+            next_ticket = self._take_ticket(cursor_ptr, num_tickets, lane_idx, False)
+            self._pull_ticket(params, state, ticket, lane_idx)
+            ticket = next_ticket
+        if cutlass.const_expr(params.trace is not None):
+            if lane_idx == 0:
+                params.trace[trace_slot + 1] = _globaltimer()
+
+
 @dataclass
 class CompiledHeadShardPullGemm:
     compiled: object
+    # launch_fn(peer_address_table, epoch) enqueues one launch on the current
+    # stream.
+    launch_fn: Callable[[torch.Tensor, int], None]
+    implementation: str
     peer_address_table_torch: torch.Tensor
     pull_cursors_torch: torch.Tensor
     ready_counts_torch: torch.Tensor
@@ -2384,6 +2962,7 @@ class CompiledHeadShardPullGemm:
     pull_rows_per_ticket: int = 0
     pull_col_chunks: int = 1
     bias_torch: torch.Tensor | None = None
+    trace: torch.Tensor | None = None
     # Launches share ``dy`` and ``out``, so callers must order them; waiting
     # for ``workspace_ready_event`` once after each zeroing therefore orders
     # every later launch after it as well.
@@ -2429,21 +3008,168 @@ class CompiledHeadShardPullGemm:
                 self.workspace_ready_event
             )
             self.workspace_wait = False
-        self.compiled(
+        self.launch_fn(
             self.peer_address_table_torch
             if peer_address_table is None
             else peer_address_table,
-            self.pull_cursors_torch,
-            self.ready_counts_torch,
-            self.weight_t_view,
-            self.out_3d_view,
-            self.dy_3d_view,
-            self.bias_torch,
-            self.logical_m,
-            self.peer_rows,
             self.epoch,
         )
         self.epoch += 1
+
+
+@cache
+def _compile_framework_pull(
+    rank: int,
+    up: int,
+    n: int,
+    k: int,
+    rows_per_ticket: int,
+    elements_per_lane: int,
+    has_bias: bool,
+    device_capacity: Tuple[int, int],
+    trace: bool = False,
+) -> Tuple[object, int, int]:
+    """Compile the pull GEMM on the peer-write GEMM core; M stays dynamic."""
+
+    global _KERNEL_COMPILE_COUNT
+    assert device_capacity[0] in (10, 11)
+    op = HeadShardPullGemm(
+        rank=rank,
+        up=up,
+        rows_per_ticket=rows_per_ticket,
+        elements_per_lane=elements_per_lane,
+        n_tiles=n // PEER_TILE_N,
+        help_epilogue=n // PEER_TILE_N <= PULL_EPILOGUE_HELP_MAX_N_TILES,
+    )
+    m = cute.sym_int()
+    divisibility = 128 // cutlass.BFloat16.width
+    m_a = make_fake_tensor(cutlass.BFloat16, (m, k, 1), divisibility, leading_dim=1)
+    m_b = make_fake_tensor(cutlass.BFloat16, (n, k, 1), divisibility, leading_dim=1)
+    m_out = make_fake_tensor(cutlass.BFloat16, (m, n, 1), divisibility, leading_dim=1)
+    bias = (
+        make_fake_tensor(cutlass.BFloat16, (n,), divisibility, leading_dim=0)
+        if has_bias
+        else None
+    )
+    epi_args = PeerWriteGemm.EpilogueArguments(
+        mPeerOut=m_out,
+        peer_extras=(),
+        tiles_per_peer=n // PEER_TILE_N,
+        shard_N=n,
+        rounding_mode=RoundingMode.RN,
+        mBias=bias,
+    )
+    pull_args = PullArguments(
+        # 32-byte base alignment is required by the 256-bit pull stores.
+        dy=cute.runtime.make_fake_tensor(
+            cutlass.BFloat16, (m, k), stride=(k, 1), assumed_align=32
+        ),
+        peer_address_table=make_fake_tensor(cutlass.Uint64, (up,), 1, leading_dim=0),
+        # Both workspaces are dynamic-length so the epoch count is not compiled in.
+        pull_cursors=make_fake_tensor(cutlass.Int32, (cute.sym_int(),), 1, leading_dim=0),
+        ready_counts=make_fake_tensor(cutlass.Int32, (cute.sym_int(),), 1, leading_dim=0),
+        peer_rows=cutlass.Int32(0),
+        epoch=cutlass.Int32(0),
+        trace=(
+            make_fake_tensor(cutlass.Int64, (cute.sym_int(),), 1, leading_dim=0)
+            if trace
+            else None
+        ),
+    )
+    # Tiles in M order, every N tile of an M tile before the next M tile: the
+    # rows pulled first are consumed first.
+    scheduler_args = TileSchedulerOptions(
+        max_active_clusters=cutlass.Int32(1),
+        raster_order=RasterOrderOption.AlongN,
+        max_swizzle_size=cutlass.Int32(8),
+        n_rotation=cutlass.Int32(0),
+    )
+    with _cutlass_442_converter_compatibility():
+        compiled = cute.compile(
+            op,
+            m_a,
+            m_b,
+            None,
+            epi_args,
+            pull_args,
+            scheduler_args,
+            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+            options="--enable-tvm-ffi",
+        )
+    _KERNEL_COMPILE_COUNT += 1
+    return compiled, op.ab_stage, op.epi_stage
+
+
+def _bind_framework_pull(
+    compiled: object,
+    weight: torch.Tensor,
+    out: torch.Tensor,
+    dy: torch.Tensor,
+    bias: torch.Tensor | None,
+    pull_cursors: torch.Tensor,
+    ready_counts: torch.Tensor,
+    peer_rows: int,
+    trace: torch.Tensor | None = None,
+) -> Callable[[torch.Tensor, int], None]:
+    import tvm_ffi
+
+    m_rows, k = int(dy.shape[0]), int(dy.shape[1])
+    n = int(weight.shape[0])
+    # (M, K, L) views whose L stride keeps the 16-byte divisibility of the
+    # compiled TMA operands.
+    a_p = dy.as_strided((m_rows, k, 1), (k, 1, m_rows * k))
+    b_p = weight.as_strided((n, k, 1), (k, 1, n * k))
+    out_p = out.as_strided((m_rows, n, 1), (n, 1, m_rows * n))
+
+    # Bound tensors are converted once. ``a_p`` and the peer table stay torch
+    # tensors: the launch takes its stream from torch's current stream.
+    def ffi(tensor):
+        return None if tensor is None else tvm_ffi.from_dlpack(tensor)
+
+    epi_args = PeerWriteGemm.EpilogueArguments(
+        mPeerOut=ffi(out_p),
+        peer_extras=(),
+        tiles_per_peer=None,
+        shard_N=None,
+        rounding_mode=None,
+        mBias=ffi(bias),
+    )
+    b_ffi, dy_ffi, trace_ffi = ffi(b_p), ffi(dy), ffi(trace)
+    cursors_ffi, ready_ffi = ffi(pull_cursors), ffi(ready_counts)
+    device_id = out.device.index if out.device.index is not None else torch.cuda.current_device()
+    scheduler_args = TileSchedulerOptions(
+        max_active_clusters=cutlass.Int32(
+            get_max_active_clusters(
+                PEER_CLUSTER_M * PEER_CLUSTER_N,
+                device_capacity=get_device_capacity(out.device),
+                device_id=device_id,
+            )
+        ),
+        raster_order=None,
+        # One swizzle group spanning all N tiles: plain M-major tile order.
+        max_swizzle_size=cutlass.Int32(1 << 30),
+        n_rotation=cutlass.Int32(0),
+    )
+
+    def launch(peer_address_table: torch.Tensor, epoch: int) -> None:
+        compiled(
+            a_p,
+            b_ffi,
+            None,
+            epi_args,
+            PullArguments(
+                dy_ffi,
+                peer_address_table,
+                cursors_ffi,
+                ready_ffi,
+                peer_rows,
+                epoch,
+                trace_ffi,
+            ),
+            scheduler_args,
+        )
+
+    return launch
 
 
 def _check_bf16_cuda_contiguous(name: str, tensor: torch.Tensor) -> None:
@@ -2482,6 +3208,7 @@ def compile_headshard_pull_gemm(
     enable_bulk_pull: bool = DEFAULT_ENABLE_BULK_PULL,
     enable_clc: bool = True,
     clc_sched_stages: int = DEFAULT_CLC_SCHED_STAGES,
+    implementation: str | None = None,
 ) -> CompiledHeadShardPullGemm:
     """Compile (or fetch from cache) a warp-specialized single-kernel config.
 
@@ -2509,9 +3236,23 @@ def compile_headshard_pull_gemm(
 
     The per-epoch workspaces are zeroed on ``stream`` (default: the current
     stream); a launch runs on the current stream or the one it is given.
+
+    ``implementation`` selects ``"framework"`` (the pull on the peer-write
+    GEMM core, the default; the tile, stage and CLC arguments do not apply)
+    or ``"legacy"`` (the original 1-CTA kernel); the ``MEGA_UP_PULL_IMPL``
+    environment variable sets the default.
     """
     global _KERNEL_COMPILE_COUNT
 
+    if implementation is None:
+        implementation = os.environ.get("MEGA_UP_PULL_IMPL", "framework")
+    if implementation not in ("framework", "legacy"):
+        raise ValueError(f"unknown implementation {implementation!r}")
+    if implementation == "framework":
+        # Ready counts are per 128-row CTA tile of the 256x256 2-CTA tiles.
+        tile_m = PEER_TILE_M // PEER_CLUSTER_M
+        tile_n = PEER_TILE_N
+        tile_k = DEFAULT_TILE_K
     if up not in (2, 4, 8):
         raise ValueError(f"up must be one of (2, 4, 8), got {up}")
     if not (0 <= rank < up):
@@ -2657,6 +3398,75 @@ def compile_headshard_pull_gemm(
     weight_t_view = weight.unsqueeze(-1)
     out_3d_view = out.unsqueeze(-1)
 
+    if implementation == "framework":
+        trace = None
+        if os.environ.get("MEGA_UP_PULL_TRACE") == "1":
+            n_tiles = n // PEER_TILE_N
+            num_ctas = PEER_CLUSTER_M * _ceil_div(num_m_tiles, PEER_CLUSTER_M) * n_tiles
+            trace = torch.zeros(
+                (3 * num_m_tiles * n_tiles + 2 * num_ctas,),
+                dtype=torch.int64,
+                device=out.device,
+            )
+        enable_bulk_pull = False
+        pull_col_chunks = 1
+        pull_rows_per_ticket = _cooperative_rows_per_ticket(k)
+        compiled, num_ab_stage, num_c_stage = _compile_framework_pull(
+            rank,
+            up,
+            n,
+            k,
+            pull_rows_per_ticket,
+            _select_pull_elements_per_lane(shard_k),
+            bias is not None,
+            get_device_capacity(out.device),
+            trace is not None,
+        )
+        return CompiledHeadShardPullGemm(
+            compiled=compiled,
+            launch_fn=_bind_framework_pull(
+                compiled,
+                weight,
+                out,
+                dy,
+                bias,
+                pull_cursors,
+                ready_counts,
+                peer_rows,
+                trace,
+            ),
+            implementation=implementation,
+            trace=trace,
+            peer_address_table_torch=peer_address_table,
+            pull_cursors_torch=pull_cursors,
+            ready_counts_torch=ready_counts,
+            workspace_ready_event=workspace_ready_event,
+            weight_t_view=weight_t_view,
+            out_3d_view=out_3d_view,
+            dy_3d_view=dy_3d_view,
+            logical_m=logical_m,
+            m_rows=logical_m,
+            n=n,
+            k=k,
+            rank=rank,
+            up=up,
+            tile_m=tile_m,
+            tile_n=tile_n,
+            pull_chunk_m=pull_chunk_m,
+            num_ab_stages=num_ab_stage,
+            num_c_stages=num_c_stage,
+            max_active_ctas=max_active_ctas,
+            use_tma_store=True,
+            enable_setmaxnreg=False,
+            workspace_epochs=workspace_epochs,
+            peer_rows=peer_rows,
+            enable_clc=True,
+            enable_bulk_pull=enable_bulk_pull,
+            pull_rows_per_ticket=pull_rows_per_ticket,
+            pull_col_chunks=pull_col_chunks,
+            bias_torch=bias,
+        )
+
     op = HeadShardPullGemmKernel(
         tile_m=tile_m,
         tile_n=tile_n,
@@ -2689,7 +3499,7 @@ def compile_headshard_pull_gemm(
         raise ValueError("a bias requires the TMA-store epilogue")
 
     cache_key = (
-        IMPLEMENTATION_REVISION,
+        LEGACY_IMPLEMENTATION_REVISION,
         rank,
         up,
         n,
@@ -2755,8 +3565,24 @@ def compile_headshard_pull_gemm(
         _KERNEL_CACHE[cache_key] = cached
     compiled, num_ab_stage, num_c_stage, use_tma_store_resolved = cached
 
+    def launch(table: torch.Tensor, epoch: int) -> None:
+        compiled(
+            table,
+            pull_cursors,
+            ready_counts,
+            weight_t_view,
+            out_3d_view,
+            dy_3d_view,
+            bias,
+            logical_m,
+            peer_rows,
+            epoch,
+        )
+
     return CompiledHeadShardPullGemm(
         compiled=compiled,
+        launch_fn=launch,
+        implementation=implementation,
         peer_address_table_torch=peer_address_table,
         pull_cursors_torch=pull_cursors,
         ready_counts_torch=ready_counts,

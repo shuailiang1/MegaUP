@@ -8,11 +8,11 @@ projection with the data movement of a Ulysses all-to-all:
    directly into the symmetric-memory slot of the GPU that owns those heads.
    It replaces `linear + permute + all_to_all`, the exchange in front of
    attention.
-2. **Head-shard pull GEMM** (head-parallel to sequence-parallel). Dedicated
-   warps pull the head shards of each row from the peers' symmetric memory and
-   assemble the dense input while the MMA warps already consume completed
-   tiles. It replaces `all_to_all + permute + linear`, the exchange after
-   attention.
+2. **Head-shard pull GEMM** (head-parallel to sequence-parallel). Warps that
+   the GEMM leaves idle or waiting pull the head shards of each row from the
+   peers' symmetric memory and assemble the dense input while the MMA warps
+   already consume completed tiles. It replaces `all_to_all + permute +
+   linear`, the exchange after attention.
 
 Neither kernel launches a separate collective or permutation, and both produce
 the same bits as the PyTorch reference (`torch.nn.functional.linear` +
@@ -22,6 +22,9 @@ small M; see [Correctness](#correctness).
 The repository contains only the two kernels, their symmetric-memory runtime,
 host APIs for the BSHD, SBHD and packed THD layouts, tests and benchmarks. It
 does not contain attention kernels, model code or framework integration.
+
+This branch holds the development version 0.4.0.dev0; release 0.3.0 is on
+`main`. [Since 0.3.0](#since-030) lists what changed and how it was measured.
 
 | Layout | `*peer_write_gemm_*`: input to output | `*headshard_pull_gemm_*`: input to output | Layout copies |
 | --- | --- | --- | --- |
@@ -112,10 +115,10 @@ routes every 64-column subtile on its own. An odd number of 256-wide N tiles
   0.1.10 or newer; the DSL releases in between were not run.
 - Contiguous BF16 tensors; a bias must be 16-byte aligned.
 
-The first peer-write compilation temporarily installs, then restores, a
-CUTLASS DSL argument-converter compatibility shim. Do not compile an
-unrelated CuTe DSL kernel concurrently in another Python thread during that
-first call.
+Compiling a kernel temporarily installs, then restores, a CUTLASS DSL
+argument-converter compatibility shim. Do not compile an unrelated CuTe DSL
+kernel concurrently in another Python thread during the first call of a new
+configuration.
 
 ## Install
 
@@ -300,12 +303,47 @@ rank's slot of the symmetric arena:
 
 ### Head-shard pull GEMM
 
-Each CTA of the persistent kernel runs four epilogue warps, one MMA warp, one
-TMA warp and two pull warps. Pull warps take tickets of 4, 8 or 16 rows from a
-global atomic queue, copy the rows' head shards from every peer into the local
-dense input, and publish one release-ordered ready count per M tile; the TMA
-warp waits for an M tile's count before loading its A tiles. Two CTAs of a 1x2
-cluster share each M tile and multicast A.
+The pull kernel is the peer-write kernel's GEMM with `out` as its only output,
+on the local GPU: the same 256x256 tiles on 2-CTA clusters, tile scheduling
+and store epilogue. The dense input is assembled by the warps that this GEMM
+leaves idle or waiting:
+
+- A pull ticket is the largest power-of-two number of whole rows that fits
+  24 KiB (16 rows at K = 512, 4 at K = 2048, one row above K = 6144), at
+  least one row. Tickets are taken in row order from one atomic queue per
+  call. A warp copies a ticket's head shards from the peers into the local
+  dense input with per-lane vector loads (256-, 128- or 64-bit lanes, the
+  widest that tiles the shard), keeps about 384 BF16 elements per lane in
+  registers between the loads and the stores, and then adds one to the
+  release-ordered ready count of the ticket's 128-row tile.
+- A rank copies a ticket peer by peer and starts at its own shard, so the
+  ranks do not all read from the same peer at the same moment.
+- Three kinds of warps pull. The warp that the peer-write kernel leaves idle
+  pulls until the queue is empty. The A/B load warp waits for a tile's ready
+  count before it issues the tile's loads, and pulls tickets instead of
+  spinning while rows are missing. With at most ten 256-wide N tiles, the
+  epilogue warps also pull while they wait for an accumulator: such narrow
+  outputs are bound by the pull at large M, whereas with more N tiles the
+  epilogue warps' pulling only delayed the epilogue.
+- Tiles are visited M-major (every N tile of an M tile before the next M
+  tile), so the rows pulled first are consumed first.
+- With dynamic tile scheduling, one cluster is launched per tile and a running
+  cluster claims tiles whose clusters have not started. The scheduler warp now
+  reserves the slot through which it hands a tile to its cluster before it
+  claims the tile, not after. Claiming first let a busy cluster take a tile
+  that a free SM would have started at once; when the kernel ran right after
+  other work, that could add about one tile time (0.05 ms at 2,048 rows and
+  K = 12288). The peer-write kernel shares this scheduler.
+
+`MEGA_UP_PULL_IMPL=legacy` (or `implementation="legacy"` of
+`compile_headshard_pull_gemm`) selects the pull kernel of release 0.3.0 for
+comparison. It is a persistent GEMM of its own (128x256 tiles) in which each
+CTA runs four epilogue warps, one MMA warp, one TMA warp and two pull warps.
+Pull warps take tickets of 4, 8 or 16 rows from a global atomic queue, copy
+the rows' head shards from every peer into the local dense input, and publish
+one release-ordered ready count per M tile; the TMA warp waits for an M tile's
+count before loading its A tiles. Two CTAs of a 1x2 cluster share each M tile
+and multicast A. In that kernel:
 
 - The copy uses the widest per-lane vector that tiles the shard: 256-, 128- or
   64-bit lanes (shards that are multiples of 512, 256 or 128 columns).
@@ -450,6 +488,9 @@ elementwise contention and 72/200 under mixed contention at hidden 2048.
 
 ## Performance
 
+The tables of this section were measured with release 0.3.0, except those
+under [Since 0.3.0](#since-030).
+
 Setup: one 8-GPU node with NVLink and no other workload, CUTLASS DSL 4.4.2
 (for 4.8.1 see [CUTLASS DSL 4.8.1](#cutlass-dsl-481)),
 `benchmarks/bench_bshd.py` with the packed THD layout and 65,536 tokens per
@@ -590,6 +631,89 @@ with 4.4.2 (median 1.00x). The 4.4.2 ratios on that node were within 0.04 of
 the table above; 6144x2048 at U = 4 took 1.19x (peer-write) and 1.16x (pull)
 the GEMM.
 
+### Since 0.3.0
+
+This development version changes two things, and both matter most at small
+token counts:
+
+- **Per-call cost.** A prepared call costs about 0.04 ms of host time instead
+  of 0.11 ms (peer-write) and 0.21 ms (pull), and crosses one symmetric
+  barrier instead of two when the arena holds two operations side by side
+  (see [Runtime](#runtime)).
+- **Pull kernel.** The pull GEMM runs on the peer-write kernel's GEMM core
+  (see [Head-shard pull GEMM](#head-shard-pull-gemm)).
+
+The numbers below compare the new pull kernel with the 0.3.0 pull kernel
+(`MEGA_UP_PULL_IMPL=legacy`). Both were compiled in one process, each with a
+runtime and a prepared executable of its own, so both use this version's
+per-call path. They were timed in one rotating loop together with the PyTorch
+pipeline and the dense GEMM: every sample starts after a host synchronization
+and is the maximum over the ranks, and the numbers are medians. Nodes of the
+type used above, default clocks, CUTLASS DSL 4.4.2, packed THD, no bias. In
+every configuration the outputs of the two kernels were bitwise equal.
+
+Token count, U = 8, on a node with no other workload. Each cell shows the
+pull API's speedup over the PyTorch pipeline and, in parentheses, the time of
+the call relative to the same call with the 0.3.0 kernel:
+
+| tokens / rank | hidden 5120 | hidden 4096 |
+| ---: | ---: | ---: |
+| 2048 | 1.33x (0.77) | 1.56x (0.82) |
+| 4096 | 1.51x (0.77) | 1.65x (0.84) |
+| 8192 | 1.64x (0.81) | 1.77x (0.89) |
+| 16384 | 1.65x (0.85) | 1.83x (0.92) |
+| 32768 | 1.86x (0.87) | 2.01x (0.92) |
+| 65536 | 1.88x (0.89) | 2.12x (0.93) |
+| 100000 | 1.92x (0.91) | 2.12x (0.93) |
+| 150000 | 1.89x (0.93) | 2.11x (0.93) |
+
+From 16,384 tokens per rank on, the new kernel alone took 0.92-1.02x the
+dense GEMM in these runs and the 0.3.0 kernel 0.98-1.16x. At hidden 2048 /
+U = 8 on another idle node, from 2,048 to 65,536 tokens per rank, the API was
+1.62-2.11x faster than the PyTorch pipeline and the call took 0.77-0.94x the
+time of the call with the 0.3.0 kernel.
+
+Small token counts, on a third idle node: the output projection and the data
+gradient of a fused QKV projection (pulls with `W` = `[hidden, H_q*D]` and
+`[hidden, (H_q + 2*H_kv)*D]`) of six attention geometries (hidden 4096 to
+8192, 32 or 64 query heads, 2 to 32 key/value heads, D = 128) at 2,048 to
+8,192 tokens per rank and U = 2, 4 and 8, 128 configurations in all. The call
+took 0.64-0.92x the time of the call with the 0.3.0 kernel (median 0.85x),
+and its speedup over the PyTorch pipeline rose from 0.85-1.28x to 1.26-1.56x
+at 2,048 tokens and from 1.14-1.69x to 1.46-1.88x at 8,192 tokens.
+
+At 65,536 tokens per rank on that node (15 configurations: square weights
+from 2048 to 8192 and the pulls 2048x8192, 4096x6144 and 4096x1024, at
+U = 2, 4 and 8), the call took 0.88-0.98x the time of the call with the 0.3.0
+kernel. The kernel alone took 0.88-0.98x, except for the two narrowest
+weights at U = 4 (1.00-1.01x).
+
+Narrow outputs at U = 2 and 4 gain least. In token sweeps at hidden below
+3072 (2,048 to 150,000 tokens per rank, measured while another job used
+other GPUs of the node), the call took 0.86-1.01x the time of the call with
+the 0.3.0 kernel, but the kernel alone took 0.93-1.07x: at U = 4 between
+8,192 and 16,384 tokens the new kernel alone was 4-8% slower, on two nodes.
+
+The peer-write kernel was compared with release 0.3.0 before the scheduler
+change described under [Head-shard pull GEMM](#head-shard-pull-gemm), for the
+fused QKV projection and the data gradient of the output projection of the
+same six geometries (128 configurations at 2,048 to 8,192 tokens per rank).
+The call took 0.74-0.99x the time of the 0.3.0 call (median 0.93x), its
+speedup over the PyTorch pipeline rose from 1.00-1.47x to 1.21-1.65x at 2,048
+tokens and from 1.48-1.85x to 1.53-1.91x at 8,192 tokens, and the kernel
+alone took 0.99-1.03x. At 65,536 tokens per rank (15 configurations) the
+kernel alone took 1.00-1.01x. The peer-write kernel has not been benchmarked
+again after that change.
+
+Correctness of this version: `pytest -m gpu tests/test_distributed.py` passes
+with CUTLASS DSL 4.4.2 (the matrix of weights, U and bias, and the
+back-to-back test at U = 2, 4 and 8), the back-to-back test also passes with
+DSL 4.8.1, and the contention test reports zero changed outputs for the new
+pull kernel at hidden 2048 / U = 8, with and without bias, and at 5120 /
+U = 8. In the token sweeps above, the outputs were also bitwise equal to the
+PyTorch pipeline's. The larger matrix under [Correctness](#correctness) was
+run with release 0.3.0 and has not been repeated.
+
 ### End to end
 
 In an end-to-end study with the diffusers implementations of Wan2.2-A14B and
@@ -617,8 +741,9 @@ slowest GPU.
   output width must be a multiple of 256 (a 2880-wide output projection is not
   supported; a 2880-wide peer-write input is).
 - A pull with a narrow input pays a roughly fixed cost on a short GEMM: at
-  `K = 512` (4096x512, U = 4) the kernel took 1.56x the GEMM and the API was no
-  faster than the PyTorch pipeline.
+  `K = 512` (4096x512, U = 4) the 0.3.0 kernel took 1.56x the GEMM and the API
+  was no faster than the PyTorch pipeline; this case has not been measured
+  with the new pull kernel.
 - BF16 only; no FP8.
 - One node: U in {2, 4, 8} over NVLink.
 - Forward-only host APIs; no autograd integration.
@@ -632,7 +757,8 @@ slowest GPU.
 mega_up/
   kernels/
     peer_write_gemm.py       peer-write GEMM (QuACK-derived, Apache-2.0)
-    headshard_pull_gemm.py   head-shard pull GEMM
+    headshard_pull_gemm.py   head-shard pull GEMM on that GEMM, and the
+                             0.3.0 pull kernel
   ops.py                     BSHD / SBHD / THD host APIs
   runtime.py                 symmetric arena, barriers, shape rule
 benchmarks/
@@ -642,11 +768,12 @@ tests/
   test_shapes.py
   test_distributed.py
   run_distributed_correctness.py
+  run_back_to_back.py
   run_pull_gemm_contention.py
 ```
 
 ## License
 
 Project-authored code is MIT-licensed. `peer_write_gemm.py` retains its
-Apache-2.0 QuACK lineage and notices. See `LICENSE`, `NOTICE`, and
-`THIRD_PARTY_LICENSES.md`.
+Apache-2.0 QuACK lineage and notices; the pull kernel imports its GEMM and
+does not copy it. See `LICENSE`, `NOTICE`, and `THIRD_PARTY_LICENSES.md`.

@@ -9,7 +9,8 @@
 #
 # Derived from QuACK 0.4.0's GEMM, which is based on NVIDIA CUTLASS CuTe
 # DSL's persistent dense GEMM example. Modified to prune unused paths and add
-# dynamic tile scheduling plus a peer-routed epilogue.
+# dynamic tile scheduling, a peer-routed epilogue and the mainloop hooks that
+# the head-shard pull kernel builds on.
 
 """Standalone BF16 persistent peer-write GEMM."""
 
@@ -40,7 +41,7 @@ from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 from cutlass.utils import LayoutEnum
 from torch import Tensor
 
-IMPLEMENTATION_REVISION = "peer-write-v5-128-byte-peer-rows"
+IMPLEMENTATION_REVISION = "peer-write-v7-clc-acquire-before-query"
 
 # Tile configuration of the host APIs: 256x256 MMA tiles on 2-CTA clusters.
 # Output columns are routed to peers per epilogue subtile, so a head shard
@@ -846,13 +847,6 @@ class TileScheduler:
         self, work_tile_info: cutlass.utils.WorkTileInfo, *, loc=None, ip=None
     ):
         params = self.params
-        producer_state = pipeline.PipelineState(
-            self._pipeline_state.stages,
-            self._pipeline_state.count,
-            self._pipeline_state.index,
-            self._pipeline_state.phase ^ 1,
-        )
-        self._scheduler_pipeline.producer_acquire(producer_state)
         sched_data = [
             work_tile_info.tile_idx[0],
             work_tile_info.tile_idx[1],
@@ -898,6 +892,13 @@ class TileScheduler:
     ):
         self.num_tiles_executed += Int32(1)
         if is_scheduler_warp:
+            producer_state = pipeline.PipelineState(
+                self._pipeline_state.stages,
+                self._pipeline_state.count,
+                self._pipeline_state.index,
+                self._pipeline_state.phase ^ 1,
+            )
+            self._scheduler_pipeline.producer_acquire(producer_state)
             self._current_work_idx, batch_idx, is_valid = self._fetch_next_work_idx(
                 loc=loc, ip=ip
             )
@@ -1469,7 +1470,8 @@ class PersistentGemm(GemmTmaBase):
             self.d_dtype,
             self.d_layout,
             epilogue_args,
-            cutlass.utils.get_smem_capacity_in_bytes(f"sm_{self.arch}"),
+            cutlass.utils.get_smem_capacity_in_bytes(f"sm_{self.arch}")
+            - self.mainloop_smem_bytes(),
             self.occupancy,
             self.epi_smem_warp_shape_mnk(),
         )
@@ -1495,6 +1497,24 @@ class PersistentGemm(GemmTmaBase):
         self.overlap_accum_sf = False
         self.iter_acc_early_release = -1
 
+    # Mainloop extension points. A subclass that passes ``mainloop_args``
+    # (instead of None) gets a mainloop warp on the otherwise idle
+    # ``epi_load_warp_id``, a wait in the A/B load warp before each tile's
+    # loads and the epilogue warps' wait for each accumulator; it implements
+    # the hooks below plus ``mainloop_wait_a``, ``mainloop_wait_acc`` and
+    # ``mainloop_warp``.
+    def mainloop_to_underlying_arguments(self, args):
+        return args
+
+    def mainloop_smem_bytes(self) -> int:
+        return 0
+
+    def mainloop_get_smem_struct(self, params):
+        return cute.struct.MemRange[Int32, 0]
+
+    def mainloop_get_smem_tensors(self, params, storage):
+        return None
+
     @cute.jit
     def __call__(
         self,
@@ -1502,14 +1522,7 @@ class PersistentGemm(GemmTmaBase):
         mB: cute.Tensor,
         mD: Optional[cute.Tensor],
         epilogue_args: tuple,
-        extra_source0: cute.Tensor,
-        extra_source1: cute.Tensor,
-        extra_source2: cute.Tensor,
-        extra_source3: cute.Tensor,
-        extra_source4: cute.Tensor,
-        extra_source5: cute.Tensor,
-        extra_source6: cute.Tensor,
-        extra_source7: cute.Tensor,
+        mainloop_args,
         scheduler_args: TileSchedulerOptions,
         stream: cuda.CUstream,
     ):
@@ -1560,6 +1573,11 @@ class PersistentGemm(GemmTmaBase):
         ) * atom_thr_size
         tma_atom_d, tma_tensor_d = self.make_tma_epilogue_atoms_and_tensors(mD)
         epilogue_params = self.epi_to_underlying_arguments(epilogue_args)
+        mainloop_params = (
+            None
+            if const_expr(mainloop_args is None)
+            else self.mainloop_to_underlying_arguments(mainloop_args)
+        )
         tile_sched_params = TileScheduler.to_underlying_arguments(
             self.get_scheduler_arguments(mA, mB, mD, scheduler_args)
         )
@@ -1610,6 +1628,7 @@ class PersistentGemm(GemmTmaBase):
                 ],
                 self.buffer_align_bytes,
             ]
+            mainloop: self.mainloop_get_smem_struct(mainloop_params)
             reserved_tail_align0: cute.struct.Align[
                 cute.struct.MemRange[Int32, 0], self.buffer_align_bytes
             ]
@@ -1627,14 +1646,7 @@ class PersistentGemm(GemmTmaBase):
             tma_atom_d,
             tma_tensor_d,
             epilogue_params,
-            extra_source0,
-            extra_source1,
-            extra_source2,
-            extra_source3,
-            extra_source4,
-            extra_source5,
-            extra_source6,
-            extra_source7,
+            mainloop_params,
             self.cluster_layout_vmnk,
             self.a_smem_layout_staged,
             self.b_smem_layout_staged,
@@ -1661,14 +1673,7 @@ class PersistentGemm(GemmTmaBase):
         tma_atom_d: Optional[cute.CopyAtom],
         mD_mnl: Optional[cute.Tensor],
         epilogue_params,
-        extra_source0: cute.Tensor,
-        extra_source1: cute.Tensor,
-        extra_source2: cute.Tensor,
-        extra_source3: cute.Tensor,
-        extra_source4: cute.Tensor,
-        extra_source5: cute.Tensor,
-        extra_source6: cute.Tensor,
-        extra_source7: cute.Tensor,
+        mainloop_params,
         cluster_layout_vmnk: cute.Layout,
         a_smem_layout: cute.ComposedLayout,
         b_smem_layout: cute.ComposedLayout,
@@ -1730,6 +1735,9 @@ class PersistentGemm(GemmTmaBase):
             else None
         )
         epi_smem_tensors = self.epi_get_smem_tensors(epilogue_params, storage)
+        mainloop_smem = None
+        if const_expr(mainloop_params is not None):
+            mainloop_smem = self.mainloop_get_smem_tensors(mainloop_params, storage)
         thr_mma = tiled_mma.get_slice(mma_tile_coord_v)
         acc_shape = tiled_mma.partition_shape_C(self.mma_tiler[:2])
         tCtAcc_fake = tiled_mma.make_fragment_C(
@@ -1815,6 +1823,8 @@ class PersistentGemm(GemmTmaBase):
                     batch_manager.len_k(batch_idx),
                     self.cta_tile_shape_mnk[2],
                 )
+                if const_expr(mainloop_params is not None):
+                    self.mainloop_wait_a(mainloop_params, tile_coord_mnkl)
                 ab_producer_state = self.load_tma(
                     ab_pipeline,
                     ab_producer_state,
@@ -1824,6 +1834,10 @@ class PersistentGemm(GemmTmaBase):
                 tile_scheduler.advance_to_next_work()
                 work_tile = tile_scheduler.get_current_work()
             ab_pipeline.producer_tail(ab_producer_state)
+
+        if const_expr(mainloop_params is not None):
+            if warp_idx == self.epi_load_warp_id:
+                self.mainloop_warp(mainloop_params, mainloop_smem)
 
         # Specialized CLC scheduler warp.
         if warp_idx == self.scheduler_warp_id:
@@ -1924,7 +1938,12 @@ class PersistentGemm(GemmTmaBase):
                     None,
                     acc_consumer_state.index,
                 ]
-                acc_pipeline.consumer_wait(acc_consumer_state)
+                if const_expr(mainloop_params is not None):
+                    self.mainloop_wait_acc(
+                        mainloop_params, acc_pipeline, acc_consumer_state, tile_coord_mnkl
+                    )
+                else:
+                    acc_pipeline.consumer_wait(acc_consumer_state)
                 copy_D = None
                 if const_expr(has_D):
                     copy_D, _, _ = self.epilog_gmem_copy_and_partition(
@@ -1955,16 +1974,7 @@ class PersistentGemm(GemmTmaBase):
                 )
                 self.epilogue(
                     epilogue_params,
-                    (
-                        extra_source0,
-                        extra_source1,
-                        extra_source2,
-                        extra_source3,
-                        extra_source4,
-                        extra_source5,
-                        extra_source6,
-                        extra_source7,
-                    ),
+                    None,
                     epi_smem_tensors,
                     epi_store_pipeline,
                     epi_tile,
@@ -2624,14 +2634,7 @@ def _compile_peer_write(
             mB,
             mD,
             epi_args,
-            mA,
-            mA,
-            mA,
-            mA,
-            mA,
-            mA,
-            mA,
-            mA,
+            None,
             make_fake_scheduler_args(),
             stream,
             options="--enable-tvm-ffi",
@@ -2687,14 +2690,7 @@ class PeerWriteLaunch:
             self.B_p,
             self.D_p,
             self.epi_args,
-            A_p,
-            A_p,
-            A_p,
-            A_p,
-            A_p,
-            A_p,
-            A_p,
-            A_p,
+            None,
             self.scheduler_args,
         )
 

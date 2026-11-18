@@ -36,7 +36,7 @@ from .runtime import (
     unsupported_shape_reason,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.4.0.dev0"
 
 __all__ = [
     "DEFAULT_MAX_ROWS",
