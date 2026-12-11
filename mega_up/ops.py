@@ -271,7 +271,7 @@ def _thd_to_destination_major(
 
 def _check_runtime_device(runtime: MegaUPRuntime) -> None:
     capability = torch.cuda.get_device_capability(runtime.device)
-    if capability[0] not in (10, 11):
+    if capability[0] not in (9, 10, 11):
         raise ValueError(
             "Mega-UP kernels do not support this GPU (compute capability "
             f"{capability})"
@@ -1520,7 +1520,7 @@ def _compile_pull(
             bias=bias,
             workspace_epochs=workspace_epochs,
             peer_rows=rows,
-            enable_clc=True,
+            enable_clc=(torch.cuda.get_device_capability(runtime.device)[0] >= 10),
             enable_bulk_pull=True,
         )
     except Exception as error:
