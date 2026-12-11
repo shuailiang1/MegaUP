@@ -65,6 +65,7 @@ from cuda.bindings.driver import CUstream
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass._mlir.dialects import llvm, nvvm
 
+from ._gemm_sm90 import PeerWriteGemmSm90
 from .peer_write_gemm import (
     PEER_CLUSTER_M,
     PEER_CLUSTER_N,
@@ -169,9 +170,9 @@ PULL_WORKER_GROUP_PERIOD = 16
 PULL_ACTIVE_WORKER_GROUPS = 12
 
 
-def _select_pull_elements_per_lane(shard_k: int) -> int:
+def _select_pull_elements_per_lane(shard_k: int, arch_major: int = 10) -> int:
     """Widest per-lane vector such that one warp-wide copy tiles ``shard_k``."""
-    elements = PULL_ELEMENTS_PER_LANE
+    elements = min(8, PULL_ELEMENTS_PER_LANE) if arch_major == 9 else PULL_ELEMENTS_PER_LANE
     while elements > PULL_MIN_ELEMENTS_PER_LANE and shard_k % (WARP_SIZE * elements):
         elements //= 2
     return elements
@@ -217,17 +218,21 @@ def _vector_pull_rows_per_ticket(pull_rows_per_ticket: int, shard_k: int) -> int
     return pull_rows_per_ticket
 
 
-def _pull_column_chunks(shard_k: int, rows_in_flight: int) -> int:
+def _pull_column_chunks(
+    shard_k: int,
+    rows_in_flight: int,
+    max_elements_in_flight: int = PULL_MAX_ELEMENTS_IN_FLIGHT,
+) -> int:
     """Smallest number of equal column chunks that bounds the pull registers.
 
     A chunk must keep ``rows_in_flight * chunk`` within
-    ``PULL_MAX_ELEMENTS_IN_FLIGHT`` and stay a multiple of one 64-bit
+    ``max_elements_in_flight`` and stay a multiple of one 64-bit
     warp-wide copy (128 columns).
     """
     min_chunk = WARP_SIZE * PULL_MIN_ELEMENTS_PER_LANE
     if shard_k <= 0 or shard_k % min_chunk:
         raise ValueError(f"shard_k={shard_k} must be a positive multiple of {min_chunk}")
-    chunks = _ceil_div(rows_in_flight * shard_k, PULL_MAX_ELEMENTS_IN_FLIGHT)
+    chunks = _ceil_div(rows_in_flight * shard_k, max_elements_in_flight)
     while shard_k % chunks or (shard_k // chunks) % min_chunk:
         chunks += 1
     return chunks
@@ -2600,6 +2605,12 @@ class PullParams(ParamsBase):
 # covers it.
 PULL_LANE_ELEMENTS_IN_FLIGHT = 384
 PULL_TICKET_BYTES = WARP_SIZE * PULL_LANE_ELEMENTS_IN_FLIGHT * 2
+# On SM90 (Hopper 3-WG Cooperative), Producer WG2 has 3 dedicated pull warps
+# (W9..11) at 104 regs/thread (within the 384*168 = 64,512 CTA register pool).
+# Bounding each warp to 128 BF16/lane (64 data regs, 8 KiB/warp) keeps zero
+# register spill while conserving 3 * 8 = 24 KiB in flight per CTA.
+PULL_LANE_ELEMENTS_IN_FLIGHT_SM90 = 128
+PULL_TICKET_BYTES_SM90 = WARP_SIZE * PULL_LANE_ELEMENTS_IN_FLIGHT_SM90 * 2
 # Up to this many N tiles per row of tiles, a tile's GEMM is short enough that
 # the kernel is bound by the pull; the scheduler warps then pull too while
 # they wait for their next hand-off. With more N tiles their pulling only
@@ -2607,28 +2618,39 @@ PULL_TICKET_BYTES = WARP_SIZE * PULL_LANE_ELEMENTS_IN_FLIGHT * 2
 PULL_HELP_MAX_N_TILES = 10
 
 
-def _cooperative_rows_per_ticket(k: int) -> int:
+def _cooperative_rows_per_ticket(
+    k: int, ticket_bytes: int = PULL_TICKET_BYTES
+) -> int:
     rows = 1
-    while 2 * rows * 2 * k <= PULL_TICKET_BYTES and 2 * rows <= DEFAULT_TILE_M:
+    while 2 * rows * 2 * k <= ticket_bytes and 2 * rows <= DEFAULT_TILE_M:
         rows *= 2
     return rows
 
 
-class HeadShardPullGemm(PeerWriteGemm):
+class HeadShardPullMixin:
     """``out = dy @ weight.T (+ bias)`` on the persistent peer-write GEMM, with
     ``dy`` assembled from the peers' head shards in the same launch.
 
     Pull tickets of a few whole rows are taken in row order from one queue.
-    The GEMM warp that the peer-write kernel leaves idle pulls tickets until
-    the queue is empty; the A/B load warp pulls tickets instead of spinning
-    while its next tile's rows are missing, and for narrow outputs the
-    scheduler warps do the same while they wait for their next hand-off. Each
-    ticket gathers its rows from all peers with vector loads (not TMA, which
-    the GEMM uses) and adds one to its 128-row tile's ready count. ``out`` is
-    the epilogue's only peer output and lives on this GPU, so the GEMM core
-    (256x256 tiles on 2-CTA clusters, CLC scheduling) is exactly the
-    peer-write kernel's.
+    The idle warp(s) pull tickets until the queue is empty; the A/B load warp
+    pulls tickets instead of spinning while its next tile's rows are missing,
+    and on SM100 for narrow outputs the scheduler warps do the same while they
+    wait for their next hand-off. Each ticket gathers its rows from all peers
+    with vector loads (not TMA, which the GEMM uses) and adds one to its
+    128-row tile's ready count. ``out`` is the epilogue's only peer output and
+    lives on this GPU, so the GEMM core is reused directly from
+    ``PeerWriteGemm`` / ``PeerWriteGemmSm90``.
     """
+
+    pull_lane_elements_in_flight: int = PULL_LANE_ELEMENTS_IN_FLIGHT
+    pull_assumed_align: int = 32
+    pull_tile_mn: Tuple[int, int] = (PEER_TILE_M, PEER_TILE_N)
+    pull_use_clc: bool = True
+
+    @classmethod
+    def _pull_cluster_shape(cls, n_tiles: int) -> Tuple[int, int, int]:
+        del n_tiles
+        return (PEER_CLUSTER_M, PEER_CLUSTER_N, 1)
 
     def __init__(
         self,
@@ -2643,16 +2665,16 @@ class HeadShardPullGemm(PeerWriteGemm):
         super().__init__(
             cutlass.Float32,
             cutlass.BFloat16,
-            (PEER_TILE_M, PEER_TILE_N),
-            (PEER_CLUSTER_M, PEER_CLUSTER_N, 1),
-            use_clc_persistence=True,
+            self.pull_tile_mn,
+            self._pull_cluster_shape(n_tiles),
+            use_clc_persistence=self.pull_use_clc,
         )
         self.rank = rank
         self.up = up
         self.pull_rows_per_ticket = rows_per_ticket
         self.pull_elements_per_lane = elements_per_lane
         self.n_tiles = n_tiles
-        self.help_scheduler = help_scheduler
+        self.help_scheduler = help_scheduler and self.pull_use_clc
 
     def mainloop_to_underlying_arguments(self, args):
         return PullParams(
@@ -2683,7 +2705,7 @@ class HeadShardPullGemm(PeerWriteGemm):
                 cutlass.BFloat16,
                 params.peer_address_table[peer],
                 cute.AddressSpace.gmem,
-                assumed_align=32,
+                assumed_align=self.pull_assumed_align,
             )
             for peer in range(self.up)
         ]
@@ -2727,6 +2749,42 @@ class HeadShardPullGemm(PeerWriteGemm):
         return cute.arch.shuffle_sync(ticket, offset=0)
 
     @cute.jit
+    def _partition_pull_segment(
+        self,
+        peer_ptr: cute.Pointer,
+        dy: cute.Tensor,
+        thr_copy,
+        rank_base_row: cutlass.Int64,
+        token: cutlass.Int64,
+        peer: cutlass.Constexpr[int],
+        shard_k: cutlass.Constexpr[int],
+        k_total: cutlass.Constexpr[int],
+        col_off: cutlass.Constexpr[int],
+        chunk_k: cutlass.Constexpr[int],
+    ):
+        src_off = (rank_base_row + token) * cutlass.Int64(shard_k)
+        if cutlass.const_expr(col_off > 0):
+            src_off = src_off + cutlass.Int64(col_off)
+        src = thr_copy.partition_S(
+            cute.make_tensor(
+                peer_ptr + cute.assume(src_off, divby=PULL_DIVBY),
+                cute.make_layout(chunk_k),
+            )
+        )
+        dst = thr_copy.partition_D(
+            cute.make_tensor(
+                dy.iterator
+                + cute.assume(
+                    token * cutlass.Int64(k_total)
+                    + cutlass.Int64(peer * shard_k + col_off),
+                    divby=PULL_DIVBY,
+                ),
+                cute.make_layout(chunk_k),
+            )
+        )
+        return src, dst
+
+    @cute.jit
     def _pull_ticket(self, params, state, ticket: cutlass.Int32, lane_idx: cutlass.Int32):
         """Copy the rows of ``ticket`` from every peer into ``dy`` and add one
         to their tile's ready count."""
@@ -2738,11 +2796,15 @@ class HeadShardPullGemm(PeerWriteGemm):
         logical_m = dy.shape[0]
         k_total = dy.shape[1]
         shard_k = k_total // up
-        batch = max(1, PULL_LANE_ELEMENTS_IN_FLIGHT // (shard_k // WARP_SIZE))
-        segments = rows * up
+        lane_in_flight = self.pull_lane_elements_in_flight
+        col_chunks = _pull_column_chunks(shard_k, 1, WARP_SIZE * lane_in_flight)
+        chunk_k = shard_k // col_chunks
+        batch = max(1, lane_in_flight // (chunk_k // WARP_SIZE))
+        segments = rows * up * col_chunks
         rank_base_row = cutlass.Int64(self.rank) * cutlass.Int64(params.peer_rows)
         first = ticket * cutlass.Int32(rows)
-        if first + cutlass.Int32(rows) <= logical_m:
+        # When rows == 1, ticket < num_tickets == logical_m guarantees a full ticket.
+        if cutlass.const_expr(rows == 1) or first + cutlass.Int32(rows) <= logical_m:
             # Peer-major order, rotated by rank, avoids every rank hitting the
             # same peer at once; every shard of a batch is loaded before any is
             # stored.
@@ -2750,29 +2812,13 @@ class HeadShardPullGemm(PeerWriteGemm):
                 fragments = []
                 destinations = []
                 for segment in cutlass.range_constexpr(start, min(start + batch, segments)):
-                    peer_idx, row = divmod(segment, rows)
+                    peer_row, col_chunk = divmod(segment, col_chunks)
+                    peer_idx, row = divmod(peer_row, rows)
                     peer = (self.rank + peer_idx) % up
                     token = cutlass.Int64(first) + cutlass.Int64(row)
-                    src = thr_copy.partition_S(
-                        cute.make_tensor(
-                            peers[peer]
-                            + cute.assume(
-                                (rank_base_row + token) * cutlass.Int64(shard_k),
-                                divby=PULL_DIVBY,
-                            ),
-                            cute.make_layout(shard_k),
-                        )
-                    )
-                    dst = thr_copy.partition_D(
-                        cute.make_tensor(
-                            dy.iterator
-                            + cute.assume(
-                                token * cutlass.Int64(k_total)
-                                + cutlass.Int64(peer * shard_k),
-                                divby=PULL_DIVBY,
-                            ),
-                            cute.make_layout(shard_k),
-                        )
+                    src, dst = self._partition_pull_segment(
+                        peers[peer], dy, thr_copy, rank_base_row, token,
+                        peer, shard_k, k_total, col_chunk * chunk_k, chunk_k,
                     )
                     fragment = cute.make_rmem_tensor(dst.shape, cutlass.BFloat16)
                     cute.copy(tiled_copy, src, fragment)
@@ -2786,28 +2832,12 @@ class HeadShardPullGemm(PeerWriteGemm):
                     token = cutlass.Int64(first) + cutlass.Int64(row)
                     for peer_idx in cutlass.range_constexpr(up):
                         peer = (self.rank + peer_idx) % up
-                        src = thr_copy.partition_S(
-                            cute.make_tensor(
-                                peers[peer]
-                                + cute.assume(
-                                    (rank_base_row + token) * cutlass.Int64(shard_k),
-                                    divby=PULL_DIVBY,
-                                ),
-                                cute.make_layout(shard_k),
+                        for col_chunk in cutlass.range_constexpr(col_chunks):
+                            src, dst = self._partition_pull_segment(
+                                peers[peer], dy, thr_copy, rank_base_row, token,
+                                peer, shard_k, k_total, col_chunk * chunk_k, chunk_k,
                             )
-                        )
-                        dst = thr_copy.partition_D(
-                            cute.make_tensor(
-                                dy.iterator
-                                + cute.assume(
-                                    token * cutlass.Int64(k_total)
-                                    + cutlass.Int64(peer * shard_k),
-                                    divby=PULL_DIVBY,
-                                ),
-                                cute.make_layout(shard_k),
-                            )
-                        )
-                        cute.copy(tiled_copy, src, dst)
+                            cute.copy(tiled_copy, src, dst)
         # Make the generic-proxy dy stores visible to the TMA loads that
         # acquire the ready count.
         cute.arch.fence_proxy("async.global")
@@ -2946,6 +2976,28 @@ class HeadShardPullGemm(PeerWriteGemm):
                 params.trace[trace_slot + 1] = _globaltimer()
 
 
+class HeadShardPullGemm(HeadShardPullMixin, PeerWriteGemm):
+    pass
+
+
+class HeadShardPullGemmSm90(HeadShardPullMixin, PeerWriteGemmSm90):
+    pull_lane_elements_in_flight: int = PULL_LANE_ELEMENTS_IN_FLIGHT_SM90
+    pull_assumed_align: int = 16
+    pull_tile_mn: Tuple[int, int] = (128, PEER_TILE_N)
+    pull_use_clc: bool = False
+
+    @classmethod
+    def _pull_cluster_shape(cls, n_tiles: int) -> Tuple[int, int, int]:
+        return (1, 2, 1) if n_tiles % 2 == 0 else (1, 1, 1)
+
+
+PULL_CLS = {
+    9: HeadShardPullGemmSm90,
+    10: HeadShardPullGemm,
+    11: HeadShardPullGemm,
+}
+
+
 @dataclass
 class CompiledHeadShardPullGemm:
     compiled: object
@@ -3048,18 +3100,22 @@ def _compile_framework_pull(
     has_bias: bool,
     device_capacity: Tuple[int, int],
     trace: bool = False,
-) -> Tuple[object, int, int]:
+) -> Tuple[object, int, int, int]:
     """Compile the pull GEMM on the peer-write GEMM core; M stays dynamic."""
 
     global _KERNEL_COMPILE_COUNT
-    assert device_capacity[0] in (10, 11)
-    op = HeadShardPullGemm(
+    cap_major = device_capacity[0]
+    assert cap_major in (9, 10, 11)
+    if cap_major == 9 and trace:
+        raise ValueError("MEGA_UP_PULL_TRACE is not supported on SM90")
+    n_tiles = n // PEER_TILE_N
+    op = PULL_CLS[cap_major](
         rank=rank,
         up=up,
         rows_per_ticket=rows_per_ticket,
         elements_per_lane=elements_per_lane,
-        n_tiles=n // PEER_TILE_N,
-        help_scheduler=n // PEER_TILE_N <= PULL_HELP_MAX_N_TILES,
+        n_tiles=n_tiles,
+        help_scheduler=n_tiles <= PULL_HELP_MAX_N_TILES,
     )
     m = cute.sym_int()
     divisibility = 128 // cutlass.BFloat16.width
@@ -3071,18 +3127,18 @@ def _compile_framework_pull(
         if has_bias
         else None
     )
-    epi_args = PeerWriteGemm.EpilogueArguments(
+    epi_args = op.EpilogueArguments(
         mPeerOut=m_out,
         peer_extras=(),
-        tiles_per_peer=n // PEER_TILE_N,
+        tiles_per_peer=n_tiles,
         shard_N=n,
         rounding_mode=RoundingMode.RN,
         mBias=bias,
     )
     pull_args = PullArguments(
-        # 32-byte base alignment is required by the 256-bit pull stores.
+        # 32-byte alignment for SM100 256-bit stores; 16-byte for SM90 128-bit stores.
         dy=cute.runtime.make_fake_tensor(
-            cutlass.BFloat16, (m, k), stride=(k, 1), assumed_align=32
+            cutlass.BFloat16, (m, k), stride=(k, 1), assumed_align=op.pull_assumed_align
         ),
         peer_address_table=make_fake_tensor(cutlass.Uint64, (up,), 1, leading_dim=0),
         # Both workspaces are dynamic-length so the epoch count is not compiled in.
@@ -3117,7 +3173,8 @@ def _compile_framework_pull(
             options="--enable-tvm-ffi",
         )
     _KERNEL_COMPILE_COUNT += 1
-    return compiled, op.ab_stage, op.epi_stage
+    cluster_size = op.cluster_shape_mnk[0] * op.cluster_shape_mnk[1]
+    return compiled, op.ab_stage, op.epi_stage, cluster_size
 
 
 def _bind_framework_pull(
@@ -3130,6 +3187,7 @@ def _bind_framework_pull(
     ready_counts: torch.Tensor,
     peer_rows: int,
     trace: torch.Tensor | None = None,
+    cluster_size: int = PEER_CLUSTER_M * PEER_CLUSTER_N,
 ) -> Callable[[torch.Tensor, int], None]:
     import tvm_ffi
 
@@ -3160,7 +3218,7 @@ def _bind_framework_pull(
     scheduler_args = TileSchedulerOptions(
         max_active_clusters=cutlass.Int32(
             get_max_active_clusters(
-                PEER_CLUSTER_M * PEER_CLUSTER_N,
+                cluster_size,
                 device_capacity=get_device_capacity(out.device),
                 device_id=device_id,
             )
@@ -3379,6 +3437,16 @@ def compile_headshard_pull_gemm(
         )
     if not (peer_address_table.device == weight.device == out.device == dy.device):
         raise ValueError("all tensors must be on the same CUDA device")
+    device_capacity = get_device_capacity(out.device)
+    cap_major = device_capacity[0]
+    if cap_major not in PULL_CLS:
+        raise ValueError(
+            f"headshard_pull_gemm does not support this GPU (compute capability {device_capacity})"
+        )
+    if cap_major == 9 and implementation == "legacy":
+        raise ValueError(
+            "MEGA_UP_PULL_IMPL='legacy' requires SM100/SM110; use implementation='framework' on SM90"
+        )
     if bias is not None:
         _check_bf16_cuda_contiguous("bias", bias)
         if tuple(bias.shape) != (n,) or bias.device != out.device:
@@ -3421,6 +3489,8 @@ def compile_headshard_pull_gemm(
     if implementation == "framework":
         trace = None
         if os.environ.get("MEGA_UP_PULL_TRACE") == "1":
+            if cap_major == 9:
+                raise ValueError("MEGA_UP_PULL_TRACE is not supported on SM90")
             n_tiles = n // PEER_TILE_N
             num_ctas = PEER_CLUSTER_M * _ceil_div(num_m_tiles, PEER_CLUSTER_M) * n_tiles
             trace = torch.zeros(
@@ -3429,17 +3499,23 @@ def compile_headshard_pull_gemm(
                 device=out.device,
             )
         enable_bulk_pull = False
-        pull_col_chunks = 1
-        pull_rows_per_ticket = _cooperative_rows_per_ticket(k)
-        compiled, num_ab_stage, num_c_stage = _compile_framework_pull(
+        max_row_elems = WARP_SIZE * PULL_CLS[cap_major].pull_lane_elements_in_flight
+        pull_rows_per_ticket = _cooperative_rows_per_ticket(
+            k, ticket_bytes=max_row_elems * 2
+        )
+        pull_col_chunks = _pull_column_chunks(shard_k, 1, max_row_elems)
+        pull_elements = _select_pull_elements_per_lane(
+            shard_k // pull_col_chunks, arch_major=cap_major
+        )
+        compiled, num_ab_stage, num_c_stage, cluster_size = _compile_framework_pull(
             rank,
             up,
             n,
             k,
             pull_rows_per_ticket,
-            _select_pull_elements_per_lane(shard_k),
+            pull_elements,
             bias is not None,
-            get_device_capacity(out.device),
+            device_capacity,
             trace is not None,
         )
         return CompiledHeadShardPullGemm(
@@ -3454,6 +3530,7 @@ def compile_headshard_pull_gemm(
                 ready_counts,
                 peer_rows,
                 trace,
+                cluster_size=cluster_size,
             ),
             implementation=implementation,
             trace=trace,
@@ -3477,10 +3554,10 @@ def compile_headshard_pull_gemm(
             num_c_stages=num_c_stage,
             max_active_ctas=max_active_ctas,
             use_tma_store=True,
-            enable_setmaxnreg=False,
+            enable_setmaxnreg=(cap_major == 9),
             workspace_epochs=workspace_epochs,
             peer_rows=peer_rows,
-            enable_clc=True,
+            enable_clc=(cap_major >= 10),
             enable_bulk_pull=enable_bulk_pull,
             pull_rows_per_ticket=pull_rows_per_ticket,
             pull_col_chunks=pull_col_chunks,
