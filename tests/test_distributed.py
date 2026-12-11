@@ -19,16 +19,22 @@ REPO = Path(__file__).resolve().parents[1]
 
 # (heads, UP, bias) of square projections at head_dim 128.
 CASES = (
-    (16, 8, False),  # hidden 2048: 256-column shards, two peers per N tile
+    (2, 2, True),  # hidden 256: 128-column shards (two peers per N tile, n_tiles=1)
+    (16, 8, False),  # hidden 2048: 256-column shards, one peer per N tile
     (40, 8, True),  # hidden 5120: 640-column shards straddle N tiles
     (10, 2, True),  # hidden 1280: 640-column shards straddle N tiles at UP=2
     (32, 4, False),  # hidden 4096: bulk pull
     (18, 2, True),  # hidden 2304: odd number of 256-column N tiles
-    (64, 2, False),  # hidden 8192: 4096-column shards pulled in chunks
+    (64, 2, False),  # hidden 8192: 4096-column shards (SM90 col_chunks=1 boundary)
+    (66, 2, True),  # hidden 8448: 4224-column shards (SM90 odd 3 col chunks, 64-bit)
 )
 
-# (runner shape arguments, UP, bias) of rectangular projections. The
-# peer-write weight is [peer_out_heads*D, heads*D] and the pull weight
+# Large-M multi-wave shapes (M in {4095, 4096}): >66-cluster STATIC/CLC
+# persistence, serpentine swizzle, and CTA 1 tail across BSHD/SBHD/THD.
+LARGE_M_SHAPE_ARGS = "--case 1,4096 --sbhd-case 1365,3 --thd-case 1365,1365,1365"
+
+# (runner shape arguments, UP, bias) of rectangular, non-128 head_dim, and large-M
+# projections. Peer-write weight is [peer_out_heads*D, heads*D]; pull weight is
 # [pull_out_heads*D, pull_in_heads*D]; D is 128 unless given.
 RECTANGULAR_CASES = (
     # peer-write: fused GQA QKV [6144, 4096]; pull: [4096, 4096]
@@ -56,13 +62,33 @@ RECTANGULAR_CASES = (
         4,
         True,
     ),
+    # head_dim=256 + wide shard_k=8192 (SM90 2 col chunks of 4096, 128-bit, batch=1)
+    (
+        "--head-dim 256 --heads 16 --peer-out-heads 64 --pull-in-heads 64 "
+        "--pull-out-heads 16",
+        2,
+        True,
+    ),
+    # single-K-tile PeerWrite K=56 < 64 (k_tile_cnt=1 + TMA zero-pad): [1792, 56]
+    (
+        "--head-dim 56 --heads 1 --peer-out-heads 32 --pull-in-heads 32 "
+        "--pull-out-heads 32",
+        2,
+        True,
+    ),
+    # head_dim=64 + 128-column shards (two peers per N tile) at UP=8
+    ("--head-dim 64 --heads 16", 8, True),
+    # Large-M multi-wave: odd n_tiles=9 (Pull cluster=(1,1,1)) & UP=4 even n_tiles=10
+    # (unaligned shard=640, Pull cluster=(1,2,1))
+    (f"--heads 18 {LARGE_M_SHAPE_ARGS}", 2, True),
+    (f"--heads 20 {LARGE_M_SHAPE_ARGS}", 4, False),
 )
 
 
 def _supported_device_count() -> int:
     if not torch.cuda.is_available():
         return 0
-    if torch.cuda.get_device_capability(0)[0] not in (10, 11):
+    if torch.cuda.get_device_capability(0)[0] not in (9, 10, 11):
         return 0
     return torch.cuda.device_count()
 
@@ -110,6 +136,47 @@ def test_rectangular_distributed_correctness(
     _run(up, bias, shape_args)
 
 
-@pytest.mark.parametrize("up", (2, 4, 8))
-def test_back_to_back(up: int) -> None:
-    _torchrun(up, "tests/run_back_to_back.py", [], "[BACK_TO_BACK_RESULT]")
+@pytest.mark.parametrize(("up", "bias"), ((2, False), (4, True), (8, True)))
+def test_back_to_back(up: int, bias: bool) -> None:
+    _torchrun(
+        up,
+        "tests/run_back_to_back.py",
+        ["--bias"] if bias else [],
+        "[BACK_TO_BACK_RESULT]",
+    )
+
+
+def test_peer_write_dense_d_and_batched_l() -> None:
+    """Direct PeerWrite kernel check for dense D (ab_stage=3) and batched L>1 multi-wave."""
+    # Keep last so parent pytest does not initialize CUDA before torchrun subprocesses.
+    if _supported_device_count() < 1:
+        pytest.skip("needs 1 supported GPU")
+    from mega_up.kernels.peer_write_gemm import make_peer_write_launch
+
+    device = torch.device("cuda", 0)
+    # L=3, M=1473 (CTA 1 partial tail), odd n_tiles=5 (shard_N=640), 90 > 66 clusters.
+    batch_l, m, k, n, up = 3, 1473, 512, 1280, 2
+    torch.manual_seed(42)
+    a = (torch.randn(batch_l, m, k, device=device) * 0.5).to(torch.bfloat16)
+    b = (torch.randn(batch_l, n, k, device=device) / (k**0.5)).to(torch.bfloat16)
+    bias = torch.randn(n, device=device).to(torch.bfloat16)
+    dense_d = torch.full(
+        (batch_l, m, n), float("nan"), dtype=torch.bfloat16, device=device
+    )
+    peers = tuple(
+        torch.full(
+            (batch_l, m, n // up), float("nan"), dtype=torch.bfloat16, device=device
+        )
+        for _ in range(up)
+    )
+    expected = (
+        torch.bmm(a.float(), b.float().transpose(1, 2)) + bias.float().view(1, 1, n)
+    ).to(torch.bfloat16)
+    launch = make_peer_write_launch(
+        b, dense_d, peers, a_shape=tuple(a.shape), bias=bias, local_rank=up - 1
+    )
+    launch(a)
+    torch.cuda.synchronize()
+    gathered = torch.cat(peers, dim=-1)
+    torch.testing.assert_close(gathered, expected, rtol=3e-2, atol=3e-2)
+    assert torch.equal(dense_d, gathered)

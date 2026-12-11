@@ -271,7 +271,7 @@ def _thd_to_destination_major(
 
 def _check_runtime_device(runtime: MegaUPRuntime) -> None:
     capability = torch.cuda.get_device_capability(runtime.device)
-    if capability[0] not in (10, 11):
+    if capability[0] not in (9, 10, 11):
         raise ValueError(
             "Mega-UP kernels do not support this GPU (compute capability "
             f"{capability})"
@@ -395,16 +395,18 @@ def _check_out(
     expected: tuple[int, ...],
     runtime: MegaUPRuntime,
 ) -> None:
-    if out is not None and (
-        tuple(out.shape) != expected
-        or out.dtype != torch.bfloat16
-        or out.device != runtime.device
-        or not out.is_contiguous()
-    ):
-        raise ValueError(
-            "out must be contiguous BF16 on the runtime device with "
-            f"shape {expected}, got {_tensor_signature(out)}"
-        )
+    if out is not None:
+        if (
+            tuple(out.shape) != expected
+            or out.dtype != torch.bfloat16
+            or out.device != runtime.device
+            or not out.is_contiguous()
+        ):
+            raise ValueError(
+                "out must be contiguous BF16 on the runtime device with "
+                f"shape {expected}, got {_tensor_signature(out)}"
+            )
+        _check_outside_arena(out, runtime, "out")
 
 
 def _weight_widths(weight: object) -> dict[str, int]:
@@ -803,7 +805,13 @@ class _PeerWriteCall:
     def accepts(self, x: object, out: object) -> bool:
         return (
             _accepts(x, self.input_size, self.device_index)
-            and (out is None or _accepts(out, self.output_size, self.device_index))
+            and (
+                out is None
+                or (
+                    _accepts(out, self.output_size, self.device_index)
+                    and not _overlaps_arena(out, self.runtime)
+                )
+            )
             and not _overlaps_arena(x, self.runtime)
         )
 
@@ -1520,7 +1528,7 @@ def _compile_pull(
             bias=bias,
             workspace_epochs=workspace_epochs,
             peer_rows=rows,
-            enable_clc=True,
+            enable_clc=(torch.cuda.get_device_capability(runtime.device)[0] >= 10),
             enable_bulk_pull=True,
         )
     except Exception as error:
