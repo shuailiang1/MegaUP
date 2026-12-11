@@ -174,7 +174,7 @@ def main() -> None:
         raise ValueError("rank must be in [0, up)")
     device = torch.device("cuda", torch.cuda.current_device())
     capability = torch.cuda.get_device_capability(device)
-    if capability[0] not in (10, 11):
+    if capability[0] not in (9, 10, 11):
         raise RuntimeError(f"unsupported GPU (compute capability {capability})")
     torch.manual_seed(args.seed)
     module = load_kernel_module(args.kernel_file)
@@ -235,7 +235,7 @@ def main() -> None:
             workspace_epochs=epochs,
             peer_rows=peer_rows,
             max_active_ctas=max_active_ctas,
-            enable_clc=True,
+            enable_clc=(capability[0] >= 10),
             enable_bulk_pull=True,
             num_c_stages=args.c_stages,
         )
