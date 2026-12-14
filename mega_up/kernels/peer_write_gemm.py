@@ -161,7 +161,7 @@ def get_max_active_clusters(
 ) -> int:
     if device_capacity is None:
         device_capacity = get_device_capacity()
-    if device_capacity[0] not in (10, 11):
+    if device_capacity[0] not in (9, 10, 11):
         raise ValueError(
             f"active-cluster query does not support device capability {device_capacity}"
         )
@@ -478,7 +478,7 @@ def tma_get_copy_fn(
     return (copy_tma if const_expr(not single_stage) else copy_tma_single_stage), s, g
 
 
-# CLC-only tile scheduler. PersistenceMode.CLC deliberately remains value 3.
+# Persistent tile scheduler supporting SM100 CLC (3) and SM90 STATIC (1).
 class RasterOrderOption(IntEnum):
     AlongM = 0
     AlongN = 1
@@ -491,6 +491,7 @@ class RasterOrder(IntEnum):
 
 
 class PersistenceMode(IntEnum):
+    STATIC = 1
     CLC = 3
 
 
@@ -554,7 +555,7 @@ class TileScheduler:
         def create(
             args: TileSchedulerArguments, *, loc=None, ip=None
         ) -> "TileScheduler.Params":
-            assert args.persistence_mode == PersistenceMode.CLC
+            assert args.persistence_mode in (PersistenceMode.CLC, PersistenceMode.STATIC)
             problem_shape_ntile_mn = cute.select(
                 args.problem_shape_ntile_mnl, mode=[0, 1]
             )
@@ -1085,7 +1086,7 @@ def setup_epi_tensor(gemm, tensor, epi_tile=None, stage=None):
         epi_tile = gemm.epi_tile
     if stage is None:
         stage = gemm.epi_stage
-    smem_layout_staged = gemm_helpers.make_smem_layout_epi(
+    smem_layout_staged = gemm.make_smem_layout_epi(
         tensor.element_type,
         LayoutEnum.from_tensor(tensor),
         epi_tile,
@@ -1255,6 +1256,13 @@ class GemmBase:
 
 
 class GemmTmaBase(GemmBase):
+    make_smem_layout_epi = staticmethod(gemm_helpers.make_smem_layout_epi)
+
+    def _make_smem_store_op(self, layout, dtype, tiled_copy_t2r):
+        return gemm_helpers.get_smem_store_op(
+            layout, dtype, self.acc_dtype, tiled_copy_t2r
+        )
+
     @cute.jit
     def load_tma(
         self,
@@ -2391,10 +2399,15 @@ class PeerWriteMixin:
             gBias_mn = cute.make_tensor(
                 gBias.iterator, cute.make_layout((tile_M, tile_N), stride=(0, 1))
             )
-            tDgBias = tiled_copy_t2r.get_slice(tidx).partition_D(
-                cute.flat_divide(gBias_mn, epi_tile)
-            )
-            tDgBias = tiled_copy_r2s.retile(tDgBias)
+            if const_expr(tiled_copy_t2r is None):
+                tDgBias = tiled_copy_r2s.get_slice(tidx).partition_S(
+                    cute.flat_divide(gBias_mn, epi_tile)
+                )
+            else:
+                tDgBias = tiled_copy_t2r.get_slice(tidx).partition_D(
+                    cute.flat_divide(gBias_mn, epi_tile)
+                )
+                tDgBias = tiled_copy_r2s.retile(tDgBias)
             tDgBias = cute.group_modes(tDgBias, 3, cute.rank(tDgBias))
         return {"mPeerOut": None, "bias": tDgBias}
 
@@ -2439,10 +2452,9 @@ class PeerWriteMixin:
         pass
 
     def epi_make_aux_out_copy_atom_r2s(self, params, tiled_copy_t2r):
-        return gemm_helpers.get_smem_store_op(
+        return self._make_smem_store_op(
             self.aux_out_layout,
             self.aux_out_dtype,
-            self.acc_dtype,
             tiled_copy_t2r,
         )
 
@@ -2574,6 +2586,14 @@ class PeerWriteGemm(PeerWriteMixin, PersistentGemm):
     pass
 
 
+def _peer_write_cls(cap_major: int):
+    if cap_major == 9:
+        from ._gemm_sm90 import PeerWriteGemmSm90
+
+        return PeerWriteGemmSm90
+    return PeerWriteGemm
+
+
 @cache
 def _compile_peer_write(
     a_dtype,
@@ -2599,10 +2619,11 @@ def _compile_peer_write(
     assert b_dtype is BFloat16
     assert d_dtype in (None, BFloat16)
     assert peer_dtype is BFloat16
-    assert device_capacity[0] in (10, 11)
+    cap_major = device_capacity[0]
+    assert cap_major in (9, 10, 11)
     assert pingpong is False
     assert persistent is True
-    assert is_dynamic_persistent is True
+    assert is_dynamic_persistent is (cap_major >= 10)
     assert rounding_mode == RoundingMode.RN
     assert num_peers >= 1
     tile_N = tile_shape_mnk[1]
@@ -2632,7 +2653,8 @@ def _compile_peer_write(
         if has_bias
         else None
     )
-    epi_args = PeerWriteGemm.EpilogueArguments(
+    gemm_cls = _peer_write_cls(cap_major)
+    epi_args = gemm_cls.EpilogueArguments(
         mPeerOut=mPeerOut,
         peer_extras=peer_extras,
         tiles_per_peer=tiles_per_peer,
@@ -2640,12 +2662,12 @@ def _compile_peer_write(
         rounding_mode=rounding_mode,
         mBias=mBias,
     )
-    gemm_obj = PeerWriteGemm(
+    gemm_obj = gemm_cls(
         Float32,
         BFloat16,
         tile_shape_mnk,
         cluster_shape_mnk,
-        use_clc_persistence=True,
+        use_clc_persistence=is_dynamic_persistent,
     )
     stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
     with _cutlass_442_converter_compatibility():
@@ -2732,7 +2754,7 @@ def make_peer_write_launch(
     tile_K: Optional[int] = None,
     pingpong: bool = False,
     persistent: bool = True,
-    is_dynamic_persistent: bool = True,
+    is_dynamic_persistent: Optional[bool] = None,
     max_swizzle_size: int = 8,
     rounding_mode: int = RoundingMode.RN,
 ) -> PeerWriteLaunch:
@@ -2752,10 +2774,6 @@ def make_peer_write_launch(
         raise ValueError("peer_write is specialized to pingpong=False")
     if not persistent:
         raise ValueError("peer_write is specialized to persistent=True")
-    if not is_dynamic_persistent:
-        raise ValueError(
-            "peer_write is specialized to is_dynamic_persistent=True (CLC)"
-        )
     if rounding_mode != RoundingMode.RN:
         raise ValueError("peer_write only supports round-to-nearest")
     if not isinstance(B, Tensor) or B.dtype != torch.bfloat16:
@@ -2861,8 +2879,21 @@ def make_peer_write_launch(
             raise ValueError("all peer outputs must have the same shape")
 
     device_capacity = get_device_capacity(B.device)
-    if device_capacity[0] not in (10, 11):
+    cap_major = device_capacity[0]
+    if cap_major not in (9, 10, 11):
         raise ValueError("peer_write does not support this GPU")
+    if is_dynamic_persistent is None:
+        is_dynamic_persistent = cap_major >= 10
+    if cap_major == 9 and is_dynamic_persistent:
+        raise ValueError(
+            "SM90 peer_write uses STATIC persistence (is_dynamic_persistent=False)"
+        )
+    if cap_major >= 10 and not is_dynamic_persistent:
+        raise ValueError(
+            "peer_write is specialized to is_dynamic_persistent=True (CLC)"
+        )
+    if cap_major == 9 and tile_M == PEER_TILE_M:
+        tile_M = 128
     tile_shape_mnk = (
         (tile_M, tile_N, tile_K) if tile_K is not None else (tile_M, tile_N)
     )
@@ -2967,7 +2998,7 @@ def prepare_peer_write(
     tile_K: Optional[int] = None,
     pingpong: bool = False,
     persistent: bool = True,
-    is_dynamic_persistent: bool = True,
+    is_dynamic_persistent: Optional[bool] = None,
     max_swizzle_size: int = 8,
     rounding_mode: int = RoundingMode.RN,
 ) -> Callable[[], None]:
@@ -3015,7 +3046,7 @@ def peer_write(
     tile_K: Optional[int] = None,
     pingpong: bool = False,
     persistent: bool = True,
-    is_dynamic_persistent: bool = True,
+    is_dynamic_persistent: Optional[bool] = None,
     max_swizzle_size: int = 8,
     rounding_mode: int = RoundingMode.RN,
 ) -> None:

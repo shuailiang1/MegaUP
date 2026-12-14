@@ -14,6 +14,9 @@ import torch.nn.functional as F
 
 from mega_up import (
     SUPPORTED_UP_DEGREES,
+    headshard_pull_gemm_bshd,
+    headshard_pull_gemm_sbhd,
+    headshard_pull_gemm_thd,
     initialize_runtime,
     peer_write_gemm_bshd,
     peer_write_gemm_sbhd,
@@ -27,7 +30,7 @@ from mega_up import (
     prepare_thd_layout,
 )
 
-DEFAULT_BSHD_CASES = ((1, 64), (2, 17))
+DEFAULT_BSHD_CASES = ((1, 64), (2, 17), (1, 193), (1, 1))
 # Sequence-first (S, B) cases.
 DEFAULT_SBHD_CASES = ((64, 2), (17, 3))
 # Rank-local packed chunk lengths; unequal, odd, and length-1 samples.
@@ -388,14 +391,20 @@ def check_prepared_peer_write(
     *,
     name: str,
 ) -> dict[str, float]:
-    """Run a prepared peer-write on ``x``, then on a second input that the
-    launch has to bind to new storage."""
+    """Run a prepared peer-write on ``x``, then on a second input with a
+    preallocated ``out=`` buffer to verify storage rebinding and ``out=``
+    identity in one pass."""
 
     global_check(prepared(x), expected, name=f"{name}, first input", rtol=3e-2, atol=3e-2)
     second = torch.randn_like(x)
+    second_expected = baseline(second)
+    prealloc = torch.empty_like(second_expected)
+    actual_second = prepared(second, out=prealloc, validate_group=False)
+    if actual_second is not prealloc:
+        raise AssertionError(f"{name}, second input: out= must return the preallocated tensor")
     return global_check(
-        prepared(second, validate_group=False),
-        baseline(second),
+        actual_second,
+        second_expected,
         name=f"{name}, second input",
         rtol=3e-2,
         atol=3e-2,
@@ -445,7 +454,7 @@ def main() -> None:
     torch.cuda.set_device(local_rank)
     device = torch.device("cuda", local_rank)
     capability = torch.cuda.get_device_capability(device)
-    if capability[0] not in (10, 11):
+    if capability[0] not in (9, 10, 11):
         raise RuntimeError(f"unsupported GPU (compute capability {capability})")
     converter_module = importlib.import_module(
         "cutlass.cute._tvm_ffi_args_spec_converter"
@@ -549,9 +558,20 @@ def main() -> None:
             dtype=torch.bfloat16,
             device=device,
         )
-        actual_peer = peer_write_gemm_bshd(
-            x, peer_weight, peer_runtime, bias=peer_bias
+        peer_out = (
+            torch.empty(
+                (batch, args.up * sequence, peer_out_heads // args.up, head_dim),
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            if case_index == 1
+            else None
         )
+        actual_peer = peer_write_gemm_bshd(
+            x, peer_weight, peer_runtime, bias=peer_bias, out=peer_out
+        )
+        if peer_out is not None and actual_peer is not peer_out:
+            raise AssertionError(f"peer-write B={batch},S={sequence} did not return out=")
         converter_restored = torch.tensor(
             int(converter_module._convert_single_arg is converter_before),
             dtype=torch.int32,
@@ -645,6 +665,14 @@ def main() -> None:
             rtol=3e-2,
             atol=3e-2,
         )
+        if case_index == 0:
+            global_check(
+                headshard_pull_gemm_bshd(head_x, pull_weight, pull_runtime, bias=pull_bias),
+                expected_pull,
+                name=f"one-shot pull-GEMM B={batch},S={sequence}",
+                rtol=3e-2,
+                atol=3e-2,
+            )
         results.append(
             {
                 "batch": batch,
@@ -664,9 +692,20 @@ def main() -> None:
             dtype=torch.bfloat16,
             device=device,
         )
-        actual_peer = peer_write_gemm_sbhd(
-            x, peer_weight, peer_runtime, bias=peer_bias
+        peer_out = (
+            torch.empty(
+                (args.up * sequence, batch, peer_out_heads // args.up, head_dim),
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            if case_index == 1
+            else None
         )
+        actual_peer = peer_write_gemm_sbhd(
+            x, peer_weight, peer_runtime, bias=peer_bias, out=peer_out
+        )
+        if peer_out is not None and actual_peer is not peer_out:
+            raise AssertionError(f"peer-write SBHD S={sequence},B={batch} did not return out=")
         expected_peer = baseline_peer_write_sbhd(
             x,
             peer_weight,
@@ -715,7 +754,13 @@ def main() -> None:
             bias=pull_bias,
             workspace_epochs=2,
         )
+        alternate_stream = torch.cuda.Stream(device=device)
+        with torch.cuda.stream(alternate_stream):
+            actual_pull = prepared_pull(head_x, validate_group=True)
         actual_pull = prepared_pull(head_x, validate_group=True)
+        with torch.cuda.stream(alternate_stream):
+            actual_pull = prepared_pull(head_x, validate_group=True)
+        torch.cuda.current_stream(device).wait_stream(alternate_stream)
         expected_materialized, expected_pull = baseline_pull_gemm_sbhd(
             head_x,
             pull_weight,
@@ -737,6 +782,14 @@ def main() -> None:
             rtol=3e-2,
             atol=3e-2,
         )
+        if case_index == 0:
+            global_check(
+                headshard_pull_gemm_sbhd(head_x, pull_weight, pull_runtime, bias=pull_bias),
+                expected_pull,
+                name=f"one-shot pull-GEMM SBHD S={sequence},B={batch}",
+                rtol=3e-2,
+                atol=3e-2,
+            )
         sbhd_results.append(
             {
                 "sequence": sequence,
@@ -775,9 +828,25 @@ def main() -> None:
                 dtype=torch.bfloat16,
                 device=device,
             )
-            actual_peer = peer_write_gemm_thd(
-                x, peer_weight, peer_runtime, bias=peer_bias, layout=active_layout
+            peer_out = (
+                torch.empty(
+                    (args.up * tokens, peer_out_heads // args.up, head_dim),
+                    dtype=torch.bfloat16,
+                    device=device,
+                )
+                if case_index == 1
+                else None
             )
+            actual_peer = peer_write_gemm_thd(
+                x,
+                peer_weight,
+                peer_runtime,
+                bias=peer_bias,
+                layout=active_layout,
+                out=peer_out,
+            )
+            if peer_out is not None and actual_peer is not peer_out:
+                raise AssertionError(f"peer-write THD/{variant} lengths={lengths} did not return out=")
             expected_peer = baseline_peer_write_thd(
                 x,
                 peer_weight,
@@ -861,6 +930,16 @@ def main() -> None:
                 rtol=3e-2,
                 atol=3e-2,
             )
+            if case_index == 0:
+                global_check(
+                    headshard_pull_gemm_thd(
+                        head_x, pull_weight, pull_runtime, bias=pull_bias, layout=active_layout
+                    ),
+                    expected_pull,
+                    name=f"one-shot pull-GEMM THD/{variant} lengths={lengths}",
+                    rtol=3e-2,
+                    atol=3e-2,
+                )
             thd_results.append(
                 {
                     "variant": variant,
@@ -960,6 +1039,31 @@ def main() -> None:
             name="transposed rectangular weight",
             device=device,
         )
+
+    # Reject out= overlapping the runtime arena on both validated and fast paths.
+    valid_peer_out = torch.empty(
+        (1, args.up, peer_out_heads // args.up, head_dim),
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    arena_out = peer_runtime.arena.view(-1)[: valid_peer_out.numel()].view_as(
+        valid_peer_out
+    )
+    expect_collective_rejection(
+        lambda: peer_write_gemm_bshd(
+            valid_x,
+            peer_weight,
+            peer_runtime,
+            out=arena_out if dist.get_rank() == 0 else valid_peer_out,
+        ),
+        name="peer-write out= arena overlap",
+        device=device,
+    )
+    expect_collective_rejection(
+        lambda: prepared_single_row(valid_x, out=arena_out, validate_group=False),
+        name="prepared peer-write out= arena overlap (validate_group=False)",
+        device=device,
+    )
 
     if dist.get_rank() == 0:
         print(

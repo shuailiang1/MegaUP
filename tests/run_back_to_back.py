@@ -27,8 +27,10 @@ import torch.distributed as dist
 from mega_up import (
     initialize_runtime,
     prepare_headshard_pull_gemm_bshd,
+    prepare_headshard_pull_gemm_sbhd,
     prepare_headshard_pull_gemm_thd,
     prepare_peer_write_gemm_bshd,
+    prepare_peer_write_gemm_sbhd,
     prepare_peer_write_gemm_thd,
     prepare_thd_layout,
 )
@@ -46,6 +48,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--calls", type=int, default=160)
     parser.add_argument("--passes", type=int, default=3)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--bias", action="store_true", help="add fused bias to every op")
     return parser.parse_args()
 
 
@@ -69,6 +72,12 @@ def main() -> None:
             torch.bfloat16
         )
 
+    def maybe_bias(n: int, seed: int) -> torch.Tensor | None:
+        if not args.bias:
+            return None
+        generator = torch.Generator(device=device).manual_seed(seed)
+        return torch.randn(n, generator=generator, device=device).to(torch.bfloat16)
+
     shard_heads = (HIDDEN // HEAD_DIM) // up
     split = prepare_thd_layout((0, 40, 96, 160), runtime)
     # name: (kind, prepared, input shape); the share of the arena is
@@ -78,9 +87,27 @@ def main() -> None:
         "peer_thd": (
             "peer",
             prepare_peer_write_gemm_thd(
-                weight(1024, 512, 1), runtime, heads=4, head_dim=HEAD_DIM, tokens=96
+                weight(1024, 512, 1),
+                runtime,
+                heads=4,
+                head_dim=HEAD_DIM,
+                tokens=96,
+                bias=maybe_bias(1024, 101),
             ),
             (96, 4, HEAD_DIM),
+        ),
+        # 31%, split-sample THD PeerWrite (row gathers)
+        "peer_split": (
+            "peer",
+            prepare_peer_write_gemm_thd(
+                weight(1024, 768, 6),
+                runtime,
+                heads=6,
+                head_dim=HEAD_DIM,
+                layout=split,
+                bias=maybe_bias(1024, 106),
+            ),
+            (160, 6, HEAD_DIM),
         ),
         # 31%, split samples (row gathers)
         "pull_split": (
@@ -91,6 +118,7 @@ def main() -> None:
                 heads=8,
                 head_dim=HEAD_DIM,
                 layout=split,
+                bias=maybe_bias(768, 102),
                 workspace_epochs=16,
             ),
             (up * 160, shard_heads, HEAD_DIM),
@@ -105,8 +133,23 @@ def main() -> None:
                 sequence=160,
                 heads=8,
                 head_dim=HEAD_DIM,
+                bias=maybe_bias(1024, 103),
             ),
             (2, 160, 8, HEAD_DIM),
+        ),
+        # 62.5%, SBHD sequence-first PeerWrite
+        "peer_sbhd": (
+            "peer",
+            prepare_peer_write_gemm_sbhd(
+                weight(1024, 1024, 7),
+                runtime,
+                sequence=160,
+                batch=2,
+                heads=8,
+                head_dim=HEAD_DIM,
+                bias=maybe_bias(1024, 107),
+            ),
+            (160, 2, 8, HEAD_DIM),
         ),
         # 75%, B = 2
         "pull_bshd": (
@@ -118,9 +161,25 @@ def main() -> None:
                 sequence=192,
                 heads=8,
                 head_dim=HEAD_DIM,
+                bias=maybe_bias(512, 104),
                 workspace_epochs=16,
             ),
             (2, up * 192, shard_heads, HEAD_DIM),
+        ),
+        # 75%, SBHD sequence-first Pull
+        "pull_sbhd": (
+            "pull",
+            prepare_headshard_pull_gemm_sbhd(
+                weight(512, 1024, 8),
+                runtime,
+                sequence=192,
+                batch=2,
+                heads=8,
+                head_dim=HEAD_DIM,
+                bias=maybe_bias(512, 108),
+                workspace_epochs=16,
+            ),
+            (up * 192, 2, shard_heads, HEAD_DIM),
         ),
         # the whole arena
         "pull_full": (
@@ -131,6 +190,7 @@ def main() -> None:
                 heads=8,
                 head_dim=HEAD_DIM,
                 tokens=MAX_ROWS,
+                bias=maybe_bias(256, 105),
                 workspace_epochs=16,
             ),
             (up * MAX_ROWS, shard_heads, HEAD_DIM),
@@ -179,7 +239,13 @@ def main() -> None:
 
     runtime.barrier = delayed_barrier
     side = torch.cuda.Stream()
-    report: dict[str, object] = {"up": up, "calls": args.calls, "passes": []}
+    report: dict[str, object] = {
+        "up": up,
+        "calls": args.calls,
+        "bias": args.bias,
+        "ops": names,
+        "passes": [],
+    }
     failed = False
     for pass_index in range(args.passes):
         rng = random.Random(args.seed + 1000 * (pass_index + 1))
